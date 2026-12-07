@@ -86,12 +86,15 @@ class RfidController extends Controller {
         $iotModel->setAppMode($device->id, $mode);
         $iotModel->logActivity($device->id, "Mode perangkat diubah ke: " . strtoupper($mode), 200);
 
-        // Kirim push HTTP langsung ke IP ESP agar pergantian mode instan (<100ms)
+        // Kirim push HTTP langsung ke IP ESP agar pergantian mode instan (<100ms) bila di jaringan lokal yang sama
         $directSuccess = false;
         $cleanIp = preg_replace('#^https?://#', '', $device->ip_address ?? '');
         $cleanIp = rtrim($cleanIp, '/');
 
-        if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP)) {
+        $isCloud = isset($_SERVER['VERCEL']) || isset($_ENV['VERCEL']) || !empty($_SERVER['HTTP_X_VERCEL_ID']) || (!empty($_SERVER['HTTP_HOST']) && !in_array(strtolower(explode(':', $_SERVER['HTTP_HOST'])[0]), ['localhost', '127.0.0.1', '::1'], true) && filter_var(explode(':', $_SERVER['HTTP_HOST'])[0], FILTER_VALIDATE_IP) === false);
+        $isPrivIp = !empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP) && filter_var($cleanIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+
+        if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP) && !($isCloud && $isPrivIp)) {
             $ch = curl_init("http://{$cleanIp}/set_mode?mode={$mode}");
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
             curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, 1500);

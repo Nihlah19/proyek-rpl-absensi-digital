@@ -6,11 +6,14 @@ error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED & ~E_NOTICE);
 @ini_set('display_startup_errors', '0');
 @ini_set('log_errors', '1');
 
-// 1. Bersihkan parameter url jika berisi index.php
+// 1. Bersihkan parameter url jika berisi index.php atau prefix subfolder localhost
 if (isset($_GET['url'])) {
     $cleanUrl = trim($_GET['url'], '/');
+    $cleanUrl = preg_replace('#^(AbsensiRFID/web/public/|AbsensiRFID/web/|AbsensiRFID/|web/public/|public/)#i', '', $cleanUrl);
     if ($cleanUrl === '' || $cleanUrl === 'index.php' || $cleanUrl === 'api/index.php') {
         unset($_GET['url']);
+    } else {
+        $_GET['url'] = $cleanUrl;
     }
 }
 

@@ -73,9 +73,14 @@ class App {
     public function parseURL() {
         // Prioritas 1: Parameter $_GET['url'] (dari Apache .htaccess atau rewrite vercel.json)
         if (isset($_GET['url']) && !empty($_GET['url'])) {
-            $url = rtrim($_GET['url'], '/');
+            $url = trim($_GET['url'], '/');
+            $url = preg_replace('#^(AbsensiRFID/web/public/|AbsensiRFID/web/|AbsensiRFID/|web/public/|public/)#i', '', $url);
+            $url = rtrim($url, '/');
             $url = filter_var($url, FILTER_SANITIZE_URL);
-            return explode('/', $url);
+            if (!empty($url)) {
+                return explode('/', $url);
+            }
+            return [];
         }
 
         // Prioritas 2: Fallback membaca REQUEST_URI (Vercel Serverless Function / Caddy / Nginx / Apache subdirektori)

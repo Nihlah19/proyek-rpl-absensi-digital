@@ -174,8 +174,8 @@
                         <i class="fa-solid fa-tower-broadcast"></i>
                     </div>
                     <div>
-                        <h3 class="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-200">Mode Access Point (Hotspot Pengaturan)</h3>
-                        <p class="text-[11px] text-amber-800 dark:text-amber-300">ESP otomatis kembali ke Mode Client setelah konfigurasi disimpan.</p>
+                        <h3 class="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-200">Mode Access Point (Hotspot Pengaturan AP+STA)</h3>
+                        <p class="text-[11px] text-amber-800 dark:text-amber-300">Hotspot <span class="font-mono font-semibold">ESP-ABSENSI-RFID</span> bisa diaktifkan kapan saja tanpa ESP harus logout dari Wi-Fi (Mode AP+STA selama 5 menit).</p>
                     </div>
                 </div>
 
@@ -303,6 +303,7 @@ let currentActiveMode = 'client';
 let apTimerInterval = null;
 let apRemainingSeconds = 300;
 let statusPollingInterval = null;
+let sawApActiveInTab2 = false;
 let logCounter = 1;
 
 // ── Utilitas Logging ke Dark Terminal ─────────────────────────────────────────
@@ -399,21 +400,19 @@ function changeActiveDevice(deviceId) {
 // ── Tab Management (Client & AP) ─────────────────────────────────────────────
 async function handleTabClick(mode) {
     if (mode === currentActiveMode) return;
+    const prevMode = currentActiveMode;
 
     if (mode === 'ap') {
+        sawApActiveInTab2 = false;
         switchIotMode('ap');
-        const ip = document.getElementById('inputEspIp') ? document.getElementById('inputEspIp').value.trim() : '';
-        if (ip) {
-            const kirim = confirm(`Beralih ke Mode Access Point (AP)?\n\nJika Ya, perintah akan dikirim ke ESP (${ip}) agar memancarkan hotspot Wi-Fi 'ESP-ABSENSI-RFID'.\n\nKlik OK untuk mengirim perintah ke ESP sekarang, atau Batal untuk melihat informasi hotspot saja.`);
-            if (kirim) {
-                await requestSwitchMode('ap', false);
-            }
+        const kirim = confirm(`Aktifkan Mode Access Point (AP+STA) di ESP sekarang?\n\nESP tetap terhubung ke Wi-Fi sekolah/rumah (tidak logout) sambil memancarkan hotspot 'ESP-ABSENSI-RFID' (192.168.4.1) selama 5 menit.\n\nKlik OK untuk mengirim perintah ke ESP, atau Batal untuk melihat info hotspot saja.`);
+        if (kirim) {
+            await requestSwitchMode('ap', false);
         }
     } else {
         switchIotMode('client');
-        const ip = document.getElementById('inputEspIp') ? document.getElementById('inputEspIp').value.trim() : '';
-        if (ip && currentActiveMode === 'ap') {
-            const kirim = confirm("Kembalikan mikrokontroler ESP ke Mode Client (Wi-Fi Lokal)?");
+        if (prevMode === 'ap') {
+            const kirim = confirm("Tutup Hotspot AP dan kembalikan ESP ke Mode Client saja?\n\n(Wi-Fi utama ESP tetap tersambung).");
             if (kirim) {
                 await requestSwitchMode('client', false);
             }
@@ -540,7 +539,10 @@ async function pingEspDevice(silent = false) {
     }
     if (topIcon) topIcon.classList.add('fa-spin');
 
-    logToConsole(`Mengirim uji ping ke http://${ip}/ping ...`);
+    const isHttpsCloud = window.location.protocol === 'https:' && !['localhost', '127.0.0.1'].includes(window.location.hostname);
+    logToConsole(isHttpsCloud
+        ? `Memeriksa koneksi ESP (${ip}) via Cloud Heartbeat (${SERVER_HOST})...`
+        : `Mengirim uji ping ke http://${ip}/ping ...`);
 
     try {
         const formData = new FormData();
@@ -554,11 +556,19 @@ async function pingEspDevice(silent = false) {
         const json = await res.json();
 
         if (json.success && json.status === 'connected') {
+            const activeIp = json.ip || ip;
+            if (inputEspIp && activeIp && document.activeElement !== inputEspIp) {
+                inputEspIp.value = activeIp;
+                const hiddenIp = document.getElementById('formHiddenIp');
+                if (hiddenIp) hiddenIp.value = activeIp;
+            }
             if (statusBadge) statusBadge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20 shadow-xs max-w-full";
             if (statusDot) statusDot.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0";
-            if (statusText) statusText.textContent = "CONNECTED";
+            if (statusText) statusText.textContent = (json.via === 'cloud_heartbeat') ? "CONNECTED (CLOUD)" : "CONNECTED";
             if (latencyBadge) {
-                latencyBadge.textContent = `${json.latency} ms`;
+                latencyBadge.textContent = (json.via === 'cloud_heartbeat' && json.seconds_ago !== undefined)
+                    ? `${json.latency} ms • Heartbeat ${json.seconds_ago}d lalu`
+                    : `${json.latency} ms`;
                 latencyBadge.className = "text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 break-words";
             }
 
@@ -580,12 +590,12 @@ async function pingEspDevice(silent = false) {
                 }, 2000);
             }
 
-            // Cek host mismatch
+            // Cek host mismatch (skip jika terkoneksi via cloud heartbeat karena host pasti cocok)
             const espHost = (json.esp_data && json.esp_data.server_host) ? json.esp_data.server_host : '';
             const hostSyncBox = document.getElementById('hostMismatchWarning');
             const mismatchEl = document.getElementById('mismatchHostEsp');
             if (hostSyncBox && mismatchEl) {
-                if (espHost && espHost.replace(/\/$/, '').toLowerCase() !== SERVER_HOST.replace(/\/$/, '').toLowerCase()) {
+                if (json.via !== 'cloud_heartbeat' && espHost && espHost.replace(/\/$/, '').toLowerCase() !== SERVER_HOST.replace(/\/$/, '').toLowerCase()) {
                     hostSyncBox.classList.remove('hidden');
                     mismatchEl.textContent = espHost;
                     logToConsole(`Host di ESP (${espHost}) berbeda dengan Server (${SERVER_HOST}). Klik 'Sinkronkan ke ESP'.`, 'warn');
@@ -594,17 +604,17 @@ async function pingEspDevice(silent = false) {
                 }
             }
 
-            logToConsole(`Ping sukses: ${ip} CONNECTED (${json.latency} ms).`, 'success');
+            logToConsole(json.message || `Ping sukses: ${activeIp} CONNECTED (${json.latency} ms).`, 'success');
         } else {
             if (statusBadge) statusBadge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-500/20 shadow-xs max-w-full";
             if (statusDot) statusDot.className = "w-2 h-2 rounded-full bg-rose-600 shrink-0";
             if (statusText) statusText.textContent = "DISCONNECTED";
             if (latencyBadge) {
-                latencyBadge.textContent = "Timeout";
+                latencyBadge.textContent = (json.via === 'cloud_heartbeat') ? "No Heartbeat" : "Timeout";
                 latencyBadge.className = "text-xs font-mono font-bold text-rose-600 dark:text-rose-400 break-words";
             }
 
-            logToConsole(`Ping gagal: ${ip} tidak merespon (${json.message || 'Host Unreachable'}).`, 'error');
+            logToConsole(`Ping gagal: ${json.message || (ip + ' tidak merespon (Host Unreachable).')}`, 'error');
         }
     } catch (err) {
         if (statusBadge) statusBadge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-500/20 shadow-xs max-w-full";
@@ -717,23 +727,20 @@ async function syncHostToEsp() {
 // ── Switch Mode Remote ke ESP ────────────────────────────────────────────────
 async function requestSwitchMode(targetMode, needConfirm = true) {
     const ip = document.getElementById('inputEspIp') ? document.getElementById('inputEspIp').value.trim() : '';
-    if (!ip) {
-        alert("Masukkan IP ESP terlebih dahulu pada kolom IP di atas!");
-        return;
-    }
 
     if (needConfirm) {
         const msg = targetMode === 'ap' 
-            ? `Alihkan mikrokontroler (${ip}) ke Mode Access Point?\n\nAlat akan memancarkan hotspot Wi-Fi 'ESP-ABSENSI-RFID' selama 5 menit.`
-            : `Kembalikan mikrokontroler (${ip}) ke Mode Client (Wi-Fi Lokal)?`;
+            ? `Aktifkan Mode Access Point (AP+STA) di mikrokontroler sekarang?\n\nAlat akan memancarkan hotspot 'ESP-ABSENSI-RFID' (192.168.4.1) selama 5 menit TANPA memutus Wi-Fi saat ini.`
+            : `Tutup Hotspot AP dan kembalikan mikrokontroler ke Mode Client?`;
         if (!confirm(msg)) return;
     }
 
-    logToConsole(`Mengirim sinyal ganti Mode ${targetMode.toUpperCase()} ke http://${ip}/switch_mode...`);
+    logToConsole(`Mengirim perintah aktifkan Mode ${targetMode.toUpperCase()} ke ESP${ip ? ' (' + ip + ')' : ''}...`);
 
     try {
         const fd = new FormData();
         fd.append('ip', ip);
+        fd.append('device_id', currentDeviceId);
         fd.append('mode', targetMode);
 
         const res = await fetch(`${BASE_URL}/admin/iot_switch_mode`, {
@@ -743,14 +750,15 @@ async function requestSwitchMode(targetMode, needConfirm = true) {
         const json = await res.json();
         alert(json.message);
         if (json.success) {
+            if (targetMode === 'ap') sawApActiveInTab2 = false;
             switchIotMode(targetMode);
             logToConsole(json.message, 'success');
         } else {
             logToConsole(json.message, 'error');
         }
     } catch (e) {
-        alert("Gagal menghubungi ESP di " + ip + ". Pastikan ESP menyala dan berada di jaringan yang sama.");
-        logToConsole("Gagal mengirim perintah ganti mode ke ESP", 'error');
+        alert("Gagal mengirim perintah ganti mode ke server/ESP: " + e.message);
+        logToConsole("Gagal mengirim perintah ganti mode ke ESP: " + e.message, 'error');
     }
 }
 
@@ -775,19 +783,46 @@ async function refreshDeviceState() {
             const cleanIp = (dev.ip_address && dev.ip_address !== '-' && dev.ip_address !== '0.0.0.0') ? dev.ip_address : '';
             if (cleanIp) {
                 const inputEspIp = document.getElementById('inputEspIp');
-                if (inputEspIp && (!inputEspIp.value || inputEspIp.value === '192.168.1.15')) {
+                const shouldSyncIp = inputEspIp && document.activeElement !== inputEspIp && (!inputEspIp.value || inputEspIp.value === '192.168.1.15' || (dev.iot_status === 'online' && inputEspIp.value !== cleanIp));
+                if (shouldSyncIp) {
                     inputEspIp.value = cleanIp;
                     const hiddenIp = document.getElementById('formHiddenIp');
                     if (hiddenIp) hiddenIp.value = cleanIp;
                 }
             }
 
-            if (currentActiveMode === 'ap' && dev.iot_status === 'online' && cleanIp && cleanIp !== '192.168.4.1') {
-                logToConsole(`ESP terdeteksi online di Wi-Fi lokal (${cleanIp}). Mengalihkan ke Mode Client...`, 'success');
-                switchIotMode('client');
-                const inputEspIp = document.getElementById('inputEspIp');
-                if (inputEspIp) inputEspIp.value = cleanIp;
-                pingEspDevice(true);
+            const secsAgo = (dev.seconds_ago !== undefined && dev.seconds_ago !== null) ? parseInt(dev.seconds_ago, 10) : 9999;
+            if (dev.iot_status === 'online' && secsAgo <= 90) {
+                const statusBadge = document.getElementById('clientStatusBadge');
+                const statusDot = document.getElementById('clientStatusDot');
+                const statusText = document.getElementById('clientStatusText');
+                const latencyBadge = document.getElementById('clientLatencyBadge');
+                if (statusText && statusText.textContent !== 'CONNECTED' && statusText.textContent !== 'CONNECTED (CLOUD)') {
+                    if (statusBadge) statusBadge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20 shadow-xs max-w-full";
+                    if (statusDot) statusDot.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0";
+                    statusText.textContent = "CONNECTED (CLOUD)";
+                    if (latencyBadge) {
+                        latencyBadge.textContent = `Heartbeat ${Math.max(0, secsAgo)}d lalu`;
+                        latencyBadge.className = "text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 break-words";
+                    }
+                    logToConsole(`ESP terhubung via Heartbeat Cloud (IP: ${cleanIp}, ${Math.max(0, secsAgo)}s lalu).`, 'success');
+                }
+            }
+
+            if (currentActiveMode === 'ap') {
+                if (dev.net_mode === 'ap_sta' || dev.net_mode === 'ap') {
+                    if (!sawApActiveInTab2) {
+                        sawApActiveInTab2 = true;
+                        logToConsole(`Konfirmasi dari ESP: Hotspot AP+STA 'ESP-ABSENSI-RFID' aktif (WiFi Client tetap tersambung: ${cleanIp}).`, 'success');
+                    }
+                } else if (sawApActiveInTab2 && dev.iot_status === 'online' && dev.net_mode === 'client' && cleanIp && cleanIp !== '192.168.4.1') {
+                    sawApActiveInTab2 = false;
+                    logToConsole(`Hotspot AP telah ditutup & ESP berjalan di Mode Client (${cleanIp}).`, 'success');
+                    switchIotMode('client');
+                    const inputEspIp = document.getElementById('inputEspIp');
+                    if (inputEspIp) inputEspIp.value = cleanIp;
+                    pingEspDevice(true);
+                }
             }
         }
     } catch (e) {

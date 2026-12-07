@@ -2,29 +2,24 @@
 class ApiController extends Controller {
 
     private function respond($success, $message, $data = [], $http_code = 200) {
-        // Hapus output sebelumnya jika ada error PHP yang bocor
-        if (ob_get_level()) ob_clean();
+        // Bersihkan seluruh output buffer dan cegah mismatch panjang respons pada Vercel / PHP built-in server
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
+        @ini_set('zlib.output_compression', '0');
 
         http_response_code($http_code);
-        header('Content-Type: application/json');
-        header('Connection: close');
-        
-        $response = json_encode([
+        header('Content-Type: application/json; charset=UTF-8');
+        header('Access-Control-Allow-Origin: *');
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+
+        echo json_encode([
             'success' => $success,
             'message' => $message,
             'data'    => $data
         ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
-        header('Content-Length: ' . strlen($response));
-        echo $response;
-        
         if (session_id()) session_write_close();
-        @ob_flush();
-        flush();
-        if (function_exists('fastcgi_finish_request')) {
-            fastcgi_finish_request();
-        }
-        
         exit;
     }
 
@@ -38,8 +33,15 @@ class ApiController extends Controller {
             $this->respond(false, 'Missing device_code', [], 400);
         }
 
-        $headers = getallheaders();
-        $apiKey = $headers['X-Api-Key'] ?? ($headers['x-api-key'] ?? null);
+        $apiKey = $_SERVER['HTTP_X_API_KEY'] ?? null;
+        if (!$apiKey && function_exists('getallheaders')) {
+            foreach (getallheaders() as $headerName => $headerVal) {
+                if (strtolower((string)$headerName) === 'x-api-key') {
+                    $apiKey = $headerVal;
+                    break;
+                }
+            }
+        }
         
         if (!$apiKey) {
             $this->respond(false, 'Missing API Key in headers', [], 401);
@@ -65,7 +67,7 @@ class ApiController extends Controller {
     }
 
     public function iot($action = '', $type = '') {
-        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
             $this->respond(false, 'Method Not Allowed', [], 405);
         }
 
@@ -124,7 +126,9 @@ class ApiController extends Controller {
         $device = $this->validateDevice($payload);
         $deviceModel = $this->model('IotDevice');
         
-        $ip_address = $payload['ip_address'] ?? $_SERVER['REMOTE_ADDR'];
+        $forwardedFor = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '';
+        $remoteIp = !empty($forwardedFor) ? trim(explode(',', $forwardedFor)[0]) : ($_SERVER['REMOTE_ADDR'] ?? '');
+        $ip_address = !empty($payload['ip_address']) ? trim((string)$payload['ip_address']) : $remoteIp;
         $wifi_ssid  = $payload['wifi_ssid'] ?? null;
         $deviceModel->updateHeartbeatWithNetwork($device->id, $ip_address, $wifi_ssid);
         
@@ -132,11 +136,32 @@ class ApiController extends Controller {
 
         $freshDevice = $deviceModel->getDeviceById($device->id);
         $appMode = $freshDevice->app_mode ?? 'absen';
+        $reportedWifiMode = !empty($payload['wifi_mode']) ? trim((string)$payload['wifi_mode']) : 'client';
+
+        // Simpan mode jaringan aktual ESP (client / ap_sta / ap) jika berubah agar hemat query
+        if ($reportedWifiMode !== AppSetting::get('iot_net_mode_' . $device->id)) {
+            AppSetting::set('iot_net_mode_' . $device->id, $reportedWifiMode, 'Status mode WiFi aktual perangkat IoT');
+        }
 
         $responseData = [
-            'timestamp' => date('Y-m-d H:i:s'),
-            'app_mode'  => $appMode
+            'timestamp'  => date('Y-m-d H:i:s'),
+            'app_mode'   => $appMode,
+            'ip_address' => $ip_address,
+            'wifi_mode'  => $reportedWifiMode
         ];
+
+        // Cek apakah admin meminta perpindahan mode jaringan (AP+STA / Client) dari Dashboard Cloud
+        $cmdNetRaw = AppSetting::get('iot_cmd_mode_' . $device->id);
+        if (!empty($cmdNetRaw)) {
+            $parts = explode('|', (string)$cmdNetRaw, 2);
+            $cmdNetMode = $parts[0] ?? '';
+            $cmdTs = isset($parts[1]) ? (int)$parts[1] : 0;
+            if (in_array($cmdNetMode, ['ap', 'client'], true) && ($cmdTs === 0 || (time() - $cmdTs) <= 180)) {
+                $responseData['switch_net_mode'] = $cmdNetMode;
+                $deviceModel->logActivity($device->id, 'Cloud Queue Net Mode dikirim ke alat: ' . strtoupper($cmdNetMode), 200);
+            }
+            AppSetting::set('iot_cmd_mode_' . $device->id, '');
+        }
 
         // Cek jika admin mengubah konfigurasi jaringan dari dashboard admin (OTA remote config)
         if ($freshDevice && (!empty($freshDevice->pending_host) || !empty($freshDevice->pending_ssid) || !empty($freshDevice->pending_pass))) {

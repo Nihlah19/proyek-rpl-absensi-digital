@@ -93,6 +93,25 @@ class AdminController extends Controller {
         exit;
     }
 
+    private function isCloudHosting(): bool {
+        if (isset($_SERVER['VERCEL']) || isset($_ENV['VERCEL']) || !empty($_SERVER['HTTP_X_VERCEL_ID'])) {
+            return true;
+        }
+        $httpHost = strtolower(explode(':', $_SERVER['HTTP_HOST'] ?? '')[0]);
+        if (!empty($httpHost) && !in_array($httpHost, ['localhost', '127.0.0.1', '::1'], true) && filter_var($httpHost, FILTER_VALIDATE_IP) === false) {
+            return true;
+        }
+        return false;
+    }
+
+    private function isPrivateLanIp(string $ip): bool {
+        $hostOnly = explode(':', $ip)[0];
+        if (!filter_var($hostOnly, FILTER_VALIDATE_IP)) {
+            return false;
+        }
+        return filter_var($hostOnly, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // KONFIGURASI IOT & ESP (TAMPILAN MENU PENUH, BUKAN POPUP)
     // ─────────────────────────────────────────────────────────────────────────
@@ -101,18 +120,29 @@ class AdminController extends Controller {
         $iotModel = $this->model('IotDevice');
         $devices = $iotModel->getAllDevices();
 
-        // Cari IP lokal server komputer (bukan 127.0.0.1 agar dapat dijangkau ESP fisik)
-        $serverIp = gethostbyname(gethostname());
-        if (!$serverIp || $serverIp === '127.0.0.1') {
-            $serverIp = $_SERVER['SERVER_ADDR'] ?? '192.168.1.100';
-            if ($serverIp === '127.0.0.1' || $serverIp === '::1') {
-                $serverIp = '192.168.1.100';
-            }
-        }
+        $baseClean = preg_replace('#/(AbsensiRFID|web|public).*#i', '', rtrim(BASEURL, '/'));
+        $baseHostOnly = strtolower((string)(parse_url($baseClean, PHP_URL_HOST) ?? ''));
+        $isLocalLoopback = in_array($baseHostOnly, ['localhost', '127.0.0.1', '::1', ''], true);
 
-        $serverPort = $_SERVER['SERVER_PORT'] ?? '80';
-        $portSuffix = ($serverPort !== '80' && $serverPort !== '443') ? ":{$serverPort}" : '';
-        $serverHost = "http://{$serverIp}{$portSuffix}";
+        if (!$isLocalLoopback) {
+            // Gunakan host URL aktif ketika diakses dari domain hosting (misal https://www.absensmknu.web.id) atau IP LAN
+            $serverHost = $baseClean;
+            $serverIp   = $baseHostOnly;
+            $serverPort = (string)(parse_url($baseClean, PHP_URL_PORT) ?: (str_starts_with($baseClean, 'https://') ? '443' : '80'));
+        } else {
+            // Cari IP lokal server komputer (bukan 127.0.0.1 agar dapat dijangkau ESP fisik)
+            $serverIp = gethostbyname(gethostname());
+            if (!$serverIp || $serverIp === '127.0.0.1') {
+                $serverIp = $_SERVER['SERVER_ADDR'] ?? '192.168.1.100';
+                if ($serverIp === '127.0.0.1' || $serverIp === '::1') {
+                    $serverIp = '192.168.1.100';
+                }
+            }
+
+            $serverPort = $_SERVER['SERVER_PORT'] ?? '80';
+            $portSuffix = ($serverPort !== '80' && $serverPort !== '443') ? ":{$serverPort}" : '';
+            $serverHost = "http://{$serverIp}{$portSuffix}";
+        }
 
         // Tentukan perangkat yang aktif dipilih
         $selectedId = isset($_GET['device_id']) ? (int)$_GET['device_id'] : 0;
@@ -162,6 +192,60 @@ class AdminController extends Controller {
         $cleanIp = rtrim($cleanIp, '/');
 
         $startTime = microtime(true);
+        $iotModel = $this->model('IotDevice');
+        $expectedHost = preg_replace('#/(AbsensiRFID|web|public).*#i', '', rtrim(BASEURL, '/'));
+
+        // Jika web berjalan di Cloud Hosting (Vercel) dan target IP ESP adalah IP LAN Private (192.168.x.x / 10.x.x.x),
+        // server cloud tidak dapat melakukan cURL ke jaringan lokal sekolah -> verifikasi via Cloud Heartbeat HTTPS dari ESP!
+        if ($this->isCloudHosting() && $this->isPrivateLanIp($cleanIp)) {
+            $device = $deviceId > 0 ? $iotModel->getDeviceById($deviceId) : null;
+            if (!$device) {
+                $device = $iotModel->getDeviceByIp($cleanIp);
+            }
+            if (!$device) {
+                $allDevices = $iotModel->getAllDevices();
+                $device = !empty($allDevices) ? $allDevices[0] : null;
+            }
+
+            $latency = round((microtime(true) - $startTime) * 1000);
+            $secsAgo = ($device && isset($device->seconds_ago) && $device->seconds_ago !== null)
+                ? max(0, (int)$device->seconds_ago)
+                : null;
+
+            if ($device && $secsAgo !== null && $secsAgo <= 90) {
+                $reportedIp = (!empty($device->ip_address) && $device->ip_address !== '-') ? $device->ip_address : $cleanIp;
+                echo json_encode([
+                    'success'     => true,
+                    'status'      => 'connected',
+                    'via'         => 'cloud_heartbeat',
+                    'seconds_ago' => $secsAgo,
+                    'message'     => "ESP Terhubung ke Cloud (Heartbeat HTTPS aktif {$secsAgo} detik lalu, IP: {$reportedIp})",
+                    'latency'     => $latency,
+                    'ip'          => $reportedIp,
+                    'esp_data'    => [
+                        'mode'        => 'client',
+                        'status'      => 'connected',
+                        'app_mode'    => $device->app_mode ?? 'absen',
+                        'wifi_ssid'   => $device->wifi_ssid ?? '',
+                        'ip'          => $reportedIp,
+                        'last_seen'   => $device->last_seen ?? '',
+                        'server_host' => $expectedHost
+                    ]
+                ]);
+            } else {
+                $lastSeenLabel = ($device && !empty($device->last_seen)) ? $device->last_seen : 'Belum pernah terhubung ke cloud';
+                echo json_encode([
+                    'success'  => false,
+                    'status'   => 'disconnected',
+                    'via'      => 'cloud_heartbeat',
+                    'message'  => "Website aktif di Cloud ({$expectedHost}), tidak bisa ping langsung ke IP lokal {$cleanIp}. Belum ada Heartbeat HTTPS masuk dalam 90 detik terakhir (Terakhir: {$lastSeenLabel}). Pastikan ESP sudah memakai firmware HTTPS terbaru & Host diset ke {$expectedHost}.",
+                    'latency'  => $latency,
+                    'ip'       => $cleanIp
+                ]);
+            }
+            exit;
+        }
+
         $targetUrl = "http://{$cleanIp}/ping";
         
         $ch = curl_init($targetUrl);
@@ -174,7 +258,6 @@ class AdminController extends Controller {
         curl_close($ch);
 
         $latency = round((microtime(true) - $startTime) * 1000);
-        $iotModel = $this->model('IotDevice');
 
         if ($httpCode === 200 && $response) {
             $espData = json_decode($response, true);
@@ -185,6 +268,7 @@ class AdminController extends Controller {
             echo json_encode([
                 'success' => true,
                 'status'  => 'connected',
+                'via'     => 'direct_lan',
                 'message' => 'Perangkat ESP Merespon (Connected)',
                 'latency' => $latency,
                 'ip'      => $cleanIp,
@@ -201,6 +285,7 @@ class AdminController extends Controller {
                 echo json_encode([
                     'success' => true,
                     'status'  => 'connected',
+                    'via'     => 'direct_lan',
                     'message' => 'Perangkat ESP Online di Port 80 (Connected)',
                     'latency' => $latency,
                     'ip'      => $cleanIp,
@@ -210,6 +295,7 @@ class AdminController extends Controller {
                 echo json_encode([
                     'success' => false,
                     'status'  => 'disconnected',
+                    'via'     => 'direct_lan',
                     'message' => 'Perangkat tidak merespon (Disconnected: ' . ($curlError ?: 'Request Timeout') . ')',
                     'latency' => $latency,
                     'ip'      => $cleanIp
@@ -256,38 +342,67 @@ class AdminController extends Controller {
         header('Content-Type: application/json');
 
         $ip = trim($_POST['ip'] ?? '');
-        $mode = trim($_POST['mode'] ?? 'client');
-
-        if (empty($ip)) {
-            echo json_encode(['success' => false, 'message' => 'Alamat IP ESP diperlukan']);
-            exit;
+        $deviceId = (int)($_POST['device_id'] ?? 0);
+        $mode = strtolower(trim($_POST['mode'] ?? 'client'));
+        if (!in_array($mode, ['ap', 'client'], true)) {
+            $mode = 'client';
         }
 
         $cleanIp = preg_replace('#^https?://#', '', $ip);
         $cleanIp = rtrim($cleanIp, '/');
 
-        $targetUrl = "http://{$cleanIp}/switch_mode?mode={$mode}";
-        $ch = curl_init($targetUrl);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, 2000);
-        curl_setopt($ch, CURLOPT_TIMEOUT_MS, 3000);
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        $iotModel = $this->model('IotDevice');
+        $device = $deviceId > 0 ? $iotModel->getDeviceById($deviceId) : null;
+        if (!$device && !empty($cleanIp)) {
+            $device = $iotModel->getDeviceByIp($cleanIp);
+        }
+        if (!$device) {
+            $allDevs = $iotModel->getAllDevices();
+            $device = !empty($allDevs) ? $allDevs[0] : null;
+        }
+        $resolvedId = $device ? (int)$device->id : ($deviceId > 0 ? $deviceId : 1);
 
-        if ($httpCode === 200) {
+        // Jika web berada di jaringan LAN yang sama (bukan Cloud Hosting), coba push langsung ke IP ESP terlebih dahulu
+        $directSuccess = false;
+        if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP) && !($this->isCloudHosting() && $this->isPrivateLanIp($cleanIp))) {
+            $targetUrl = "http://{$cleanIp}/switch_mode?mode={$mode}";
+            $ch = curl_init($targetUrl);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, 2000);
+            curl_setopt($ch, CURLOPT_TIMEOUT_MS, 3000);
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($httpCode === 200) {
+                $directSuccess = true;
+            }
+        }
+
+        if ($directSuccess) {
+            AppSetting::set('iot_cmd_mode_' . $resolvedId, '');
             echo json_encode([
                 'success' => true,
-                'message' => "Perintah ganti ke Mode " . strtoupper($mode) . " berhasil dikirim ke ESP",
+                'via'     => 'direct_lan',
+                'message' => ($mode === 'ap')
+                    ? "Mode Access Point (AP+STA) berhasil diaktifkan pada {$cleanIp} TANPA memutus koneksi WiFi ESP!"
+                    : "ESP {$cleanIp} berhasil dikembalikan ke Mode Client murni.",
                 'mode'    => $mode
             ]);
-        } else {
-            echo json_encode([
-                'success' => false,
-                'message' => "Gagal mengirim perintah ganti mode ke ESP di {$cleanIp}. Pastikan ESP menyala dan terhubung.",
-                'mode'    => $mode
-            ]);
+            exit;
         }
+
+        // Antrekan perintah lewat Cloud Heartbeat agar ESP otomatis membuka/menutup AP+STA saat heartbeat berikutnya (<= 10 detik) tanpa logout WiFi!
+        AppSetting::set('iot_cmd_mode_' . $resolvedId, $mode . '|' . time(), 'Perintah remote ganti mode jaringan ESP (AP+STA / Client)');
+        $iotModel->logActivity($resolvedId, 'Antrean Cloud Switch Mode: ' . strtoupper($mode), 200);
+
+        echo json_encode([
+            'success' => true,
+            'via'     => 'cloud_queue',
+            'message' => ($mode === 'ap')
+                ? "Perintah Mode Access Point (AP+STA) dikirim ke antrean Cloud. Hotspot 'ESP-ABSENSI-RFID' (192.168.4.1) aktif otomatis dalam <= 10 detik pada heartbeat berikutnya TANPA memutus WiFi ESP!"
+                : "Perintah tutup Hotspot AP dikirim ke antrean Cloud. ESP tetap terhubung ke WiFi dalam Mode Client (<= 10 detik).",
+            'mode'    => $mode
+        ]);
         exit;
     }
 
@@ -342,7 +457,7 @@ class AdminController extends Controller {
         $iotModel->updateDeviceDetails($id, $dataUpdate);
 
         $directSuccess = false;
-        if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP)) {
+        if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP) && !($this->isCloudHosting() && $this->isPrivateLanIp($cleanIp))) {
             $ch = curl_init("http://{$cleanIp}/save");
             curl_setopt($ch, CURLOPT_POST, true);
             curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([
@@ -398,6 +513,9 @@ class AdminController extends Controller {
         if (!$device) {
             $devices = $iotModel->getAllDevices();
             $device = !empty($devices) ? $devices[0] : null;
+        }
+        if ($device) {
+            $device->net_mode = AppSetting::get('iot_net_mode_' . $device->id, 'client');
         }
 
         echo json_encode([

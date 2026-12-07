@@ -505,12 +505,16 @@ class DashboardController extends Controller {
 
         $result = $deviceModel->updateDeviceDetails($id, $dataUpdate);
 
-        // Coba Direct Realtime Push ke ESP jika sedang online di IP-nya
+        // Coba Direct Realtime Push ke ESP jika sedang online di IP lokal yang bisa dijangkau server
         $directAcc = false;
         if ($result && empty($_POST['cancel_pending']) && (!empty($remote_ssid) || !empty($remote_pass) || !empty($remote_host))) {
-            if ($currentDev && !empty($currentDev->ip_address) && $currentDev->ip_address !== '-' && filter_var($currentDev->ip_address, FILTER_VALIDATE_IP)) {
+            $cleanDevIp = preg_replace('#^https?://#', '', $currentDev->ip_address ?? '');
+            $isCloud = isset($_SERVER['VERCEL']) || isset($_ENV['VERCEL']) || !empty($_SERVER['HTTP_X_VERCEL_ID']) || (!empty($_SERVER['HTTP_HOST']) && !in_array(strtolower(explode(':', $_SERVER['HTTP_HOST'])[0]), ['localhost', '127.0.0.1', '::1'], true) && filter_var(explode(':', $_SERVER['HTTP_HOST'])[0], FILTER_VALIDATE_IP) === false);
+            $isPrivIp = !empty($cleanDevIp) && filter_var($cleanDevIp, FILTER_VALIDATE_IP) && filter_var($cleanDevIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false;
+
+            if ($currentDev && !empty($cleanDevIp) && filter_var($cleanDevIp, FILTER_VALIDATE_IP) && !($isCloud && $isPrivIp)) {
                 $targetHost = !empty($remote_host) ? $remote_host : rtrim(BASEURL, '/');
-                $targetHost = preg_replace('#/web/public.*#', '', $targetHost);
+                $targetHost = preg_replace('#/(AbsensiRFID|web|public).*#i', '', $targetHost);
                 $targetSsid = !empty($remote_ssid) ? $remote_ssid : ($currentDev->wifi_ssid ?? '');
 
                 $postFields = http_build_query([

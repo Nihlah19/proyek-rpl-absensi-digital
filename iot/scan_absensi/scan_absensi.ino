@@ -4,6 +4,7 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 #include <SPI.h>
 #include <MFRC522.h>
 #include <EEPROM.h>
@@ -28,7 +29,7 @@ MFRC522 mfrc522(SS_PIN, RST_PIN);
 // ================= KONFIGURASI DEFAULT =================
 const char* DEFAULT_SSID = "Absensi";
 const char* DEFAULT_PASS = "123456789";
-const char* DEFAULT_HOST = "http://10.21.92.173";
+const char* DEFAULT_HOST = "https://www.absensmknu.web.id";
 const char* API_KEY      = "password";
 const char* DEVICE_CODE  = "ESP32_RFID_001";
 
@@ -47,6 +48,7 @@ const byte DNS_PORT = 53;
 DNSServer dnsServer;
 ESP8266WebServer server(80);
 bool isConfigMode = false;
+bool isApKeepWifi = false;
 bool webPingConnected = false;
 unsigned long apStartTime = 0;
 const unsigned long AP_TIMEOUT_MS = 300000; // 5 menit (300 detik)
@@ -60,10 +62,11 @@ const unsigned long REGIS_TIMEOUT_MS = 300000; // 5 menit auto-revert ke Mode Ab
 
 // ================= NETWORK INTERVAL =================
 unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 15000; // 15 detik agar responsif dan tidak membebani wifi
+const unsigned long heartbeatInterval = 10000; // 10 detik agar responsif dan sinkron dengan cloud
 
 // ================= FORWARD DECLARATIONS =================
-void startConfigPortal();
+void startConfigPortal(bool keepWifi = false);
+void stopConfigPortalKeepWifi();
 void startLocalWebServer();
 void showStandby();
 String fitLcd16(String str);
@@ -85,29 +88,122 @@ String extractJsonValue(String json, String key);
 void handleSerialCommands();
 
 // ================= UTILITAS STRING & URL =================
+bool isIpOrLocalHost(String url) {
+  url.trim();
+  url.toLowerCase();
+  if (url.startsWith("https://")) url = url.substring(8);
+  else if (url.startsWith("http://")) url = url.substring(7);
+  int slashIdx = url.indexOf('/');
+  if (slashIdx >= 0) url = url.substring(0, slashIdx);
+  int colonIdx = url.indexOf(':');
+  if (colonIdx >= 0) url = url.substring(0, colonIdx);
+
+  if (url == "localhost" || url.endsWith(".local")) return true;
+  if (url.length() == 0) return false;
+  for (unsigned int i = 0; i < url.length(); i++) {
+    char c = url.charAt(i);
+    if ((c < '0' || c > '9') && c != '.') return false;
+  }
+  return true;
+}
+
 String sanitizeHost(String h) {
   h.trim();
   h.replace("\\/", "/");
-  if (h.length() == 0) return "http://10.21.92.173";
-  if (!h.startsWith("http://") && !h.startsWith("https://")) {
-    h = "http://" + h;
-  }
   while (h.endsWith("/")) {
     h = h.substring(0, h.length() - 1);
+  }
+  if (h.length() == 0) return String(DEFAULT_HOST);
+  if (!h.startsWith("http://") && !h.startsWith("https://")) {
+    if (isIpOrLocalHost(h)) {
+      h = "http://" + h;
+    } else {
+      h = "https://" + h;
+    }
   }
   return h;
 }
 
+String buildApiUrl(const char* apiPath) {
+  String host = sanitizeHost(String(config.api_host));
+  if (isIpOrLocalHost(host) && host.indexOf("/AbsensiRFID") < 0) {
+    return host + "/AbsensiRFID/web/public" + String(apiPath);
+  }
+  return host + String(apiPath);
+}
+
 String getApiEndpoint() {
-  return String(config.api_host) + "/AbsensiRFID/web/public/api/iot/attendance/student";
+  return buildApiUrl("/api/iot/attendance/student");
 }
 
 String getCheckEndpoint() {
-  return String(config.api_host) + "/AbsensiRFID/web/public/api/iot/check";
+  return buildApiUrl("/api/iot/check");
 }
 
 String getHeartbeatEndpoint() {
-  return String(config.api_host) + "/AbsensiRFID/web/public/api/iot/heartbeat";
+  return buildApiUrl("/api/iot/heartbeat");
+}
+
+int executePostWithClient(WiFiClient& client, const String& targetUrl, const String& payload, int timeoutMs, String& responseOut, String& redirectLocOut) {
+  redirectLocOut = "";
+  const char* headerKeys[] = {"Location"};
+  HTTPClient http;
+  http.setTimeout(timeoutMs);
+  http.setReuse(false);
+  http.collectHeaders(headerKeys, 1);
+
+  if (!http.begin(client, targetUrl)) {
+    Serial.println("[NET] Gagal inisialisasi URL: " + targetUrl);
+    return -1;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Api-Key", API_KEY);
+
+  int code = http.POST(payload);
+  if (code == 301 || code == 302 || code == 307 || code == 308) {
+    redirectLocOut = http.header("Location");
+  } else if (code > 0) {
+    responseOut = http.getString();
+  } else {
+    Serial.println("[NET ERR] HTTP " + String(code) + " (" + http.errorToString(code) + ") -> " + targetUrl);
+  }
+  http.end();
+  return code;
+}
+
+int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, String& responseOut) {
+  responseOut = "";
+  for (int hop = 0; hop < 3; hop++) {
+    int code = -1;
+    String redirectLoc = "";
+
+    if (targetUrl.startsWith("https://")) {
+      WiFiClientSecure client;
+      client.setInsecure();
+      client.setTimeout(timeoutMs);
+      code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
+    } else {
+      WiFiClient client;
+      client.setTimeout(timeoutMs);
+      code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
+    }
+
+    if ((code == 301 || code == 302 || code == 307 || code == 308) && redirectLoc.length() > 0) {
+      redirectLoc.trim();
+      if (redirectLoc.startsWith("/")) {
+        int schemeEnd = targetUrl.indexOf("://");
+        int pathStart = (schemeEnd >= 0) ? targetUrl.indexOf('/', schemeEnd + 3) : -1;
+        String baseOrigin = (pathStart > 0) ? targetUrl.substring(0, pathStart) : targetUrl;
+        redirectLoc = baseOrigin + redirectLoc;
+      }
+      Serial.println("[NET REDIRECT " + String(code) + "] -> " + redirectLoc);
+      targetUrl = redirectLoc;
+      continue;
+    }
+
+    return code;
+  }
+  return -1;
 }
 
 // ================= MANAJEMEN EEPROM =================
@@ -345,11 +441,12 @@ void handlePing() {
 
   webPingConnected = true;
 
-  String currentIp = isConfigMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  String currentIp = (isConfigMode && WiFi.status() != WL_CONNECTED) ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+  String netModeStr = isConfigMode ? (WiFi.status() == WL_CONNECTED ? "ap_sta" : "ap") : "client";
   String json = "{";
   json += "\"status\":\"connected\",";
   json += "\"success\":true,";
-  json += "\"mode\":\"" + String(isConfigMode ? "ap" : "client") + "\",";
+  json += "\"mode\":\"" + netModeStr + "\",";
   json += "\"app_mode\":\"" + currentAppMode + "\",";
   json += "\"device_code\":\"" + String(DEVICE_CODE) + "\",";
   json += "\"ip\":\"" + currentIp + "\",";
@@ -450,36 +547,41 @@ void handleSwitchMode() {
   }
 
   if (targetMode == "ap") {
-    server.send(200, "application/json", "{\"success\":true,\"mode\":\"ap\",\"message\":\"Beralih ke Mode AP (5 menit)\"}");
-    delay(500);
-    startConfigPortal();
+    server.send(200, "application/json", "{\"success\":true,\"mode\":\"ap_sta\",\"message\":\"AP Mode aktif tanpa memutus WiFi\"}");
+    delay(200);
+    startConfigPortal(true);
   } else {
-    server.send(200, "application/json", "{\"success\":true,\"mode\":\"client\",\"message\":\"Beralih ke Mode Client\"}");
-    delay(500);
+    server.send(200, "application/json", "{\"success\":true,\"mode\":\"client\",\"message\":\"Kembali ke Mode Client\"}");
+    delay(200);
     if (isConfigMode) {
-      dnsServer.stop();
-      WiFi.softAPdisconnect(true);
-      isConfigMode = false;
-      connectWiFi();
-      showStandby();
+      stopConfigPortalKeepWifi();
     }
   }
 }
 
-// ================= MODALITAS WEBSERVER =================
-void startConfigPortal() {
+// ================= MODALITAS WEBSERVER (DUAL AP+STA) =================
+void startConfigPortal(bool keepWifi) {
   isConfigMode = true;
   apStartTime = millis(); // Mulai timer 5 menit
 
-  WiFi.disconnect();
-  delay(100);
-  WiFi.mode(WIFI_AP);
-  delay(100);
+  bool staConnected = (keepWifi && WiFi.status() == WL_CONNECTED);
+  isApKeepWifi = staConnected;
+
+  if (staConnected) {
+    WiFi.mode(WIFI_AP_STA);
+    delay(100);
+  } else {
+    WiFi.disconnect();
+    delay(100);
+    WiFi.mode(WIFI_AP);
+    delay(100);
+  }
 
   IPAddress apIP(192, 168, 4, 1);
   IPAddress netMsk(255, 255, 255, 0);
   WiFi.softAPConfig(apIP, apIP, netMsk);
-  bool apStarted = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+  int apChannel = staConnected ? WiFi.channel() : 1;
+  bool apStarted = WiFi.softAP(AP_SSID, AP_PASS, apChannel, 0, 4);
 
   dnsServer.start(DNS_PORT, "*", apIP);
 
@@ -491,8 +593,12 @@ void startConfigPortal() {
   server.on("/get_mode", handleGetMode);
   server.on("/save", HTTP_POST, handleSave);
   server.onNotFound([]() {
-    server.sendHeader("Location", "http://192.168.4.1/", true);
-    server.send(302, "text/plain", "");
+    if (server.hostHeader() != WiFi.localIP().toString()) {
+      server.sendHeader("Location", "http://192.168.4.1/", true);
+      server.send(302, "text/plain", "");
+    } else {
+      handleRoot();
+    }
   });
 
   server.begin();
@@ -504,11 +610,29 @@ void startConfigPortal() {
   lcd.setCursor(0, 1);
   lcd.print("PW: 12345678");
 
-  Serial.println("\n[MODE ACCESS POINT (AP) AKTIF - AUTO SWITCH 5 MENIT]");
+  Serial.println(staConnected
+    ? "\n[MODE AP+STA AKTIF] Hotspot terbuka TANPA memutus WiFi!"
+    : "\n[MODE ACCESS POINT (AP) AKTIF - AUTO SWITCH 5 MENIT]");
   Serial.println("SSID: " + String(AP_SSID));
   Serial.println("Password: " + String(AP_PASS));
   Serial.print("IP Web Portal: ");
   Serial.println(WiFi.softAPIP());
+}
+
+void stopConfigPortalKeepWifi() {
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  isConfigMode = false;
+  isApKeepWifi = false;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.mode(WIFI_STA);
+    delay(100);
+    Serial.println("\n[HOTSPOT AP DITUTUP] Kembali ke Mode Client murni (WiFi tetap terhubung).");
+    showStandby();
+  } else {
+    connectWiFi();
+  }
 }
 
 void startLocalWebServer() {
@@ -750,7 +874,7 @@ void connectWiFi() {
     displayError("Gagal WiFi", "Mode AP (5 Menit)");
     Serial.println("\nGagal terhubung. Memulai Mode Access Point (Auto Switch 5 Menit)...");
     delay(1500);
-    startConfigPortal();
+    startConfigPortal(false);
   }
 }
 
@@ -771,21 +895,16 @@ void handleHeartbeat() {
   if (WiFi.status() == WL_CONNECTED) {
     unsigned long currentMillis = millis();
     if (currentMillis - lastHeartbeat >= heartbeatInterval || lastHeartbeat == 0) {
-      lastHeartbeat = currentMillis;
+      String endpoint = getHeartbeatEndpoint();
+      String wifiModeStr = isConfigMode ? (WiFi.status() == WL_CONNECTED ? "ap_sta" : "ap") : "client";
+      String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"ip_address\":\"" + WiFi.localIP().toString() + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\",\"wifi_mode\":\"" + wifiModeStr + "\"}";
+      String resp = "";
 
-      WiFiClient client;
-      client.setTimeout(2500); // Cegah blocking 15 detik yang membuat wifi putus
-      HTTPClient http;
-      http.setTimeout(2500);
-      http.begin(client, getHeartbeatEndpoint());
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("X-Api-Key", API_KEY);
-
-      String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"ip_address\":\"" + WiFi.localIP().toString() + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\"}";
-      int httpResponseCode = http.POST(payload);
+      int httpResponseCode = sendHttpPostJson(endpoint, payload, 6000, resp);
+      lastHeartbeat = millis();
 
       if (httpResponseCode == 200) {
-        String resp = http.getString();
+        Serial.println("[HEARTBEAT OK] 200 -> " + endpoint);
 
         // Sinkronisasi Mode Operasional (Absensi vs Registrasi) dari server
         if (resp.indexOf("\"app_mode\":\"regis\"") > 0) {
@@ -796,6 +915,13 @@ void handleHeartbeat() {
           if (currentAppMode != "absen") {
             setAppMode("absen");
           }
+        }
+
+        // Perintah remote buka/tutup Hotspot AP dari dashboard web tanpa memutus WiFi (AP+STA)
+        if (resp.indexOf("\"switch_net_mode\":\"ap\"") > 0) {
+          if (!isConfigMode) startConfigPortal(true);
+        } else if (resp.indexOf("\"switch_net_mode\":\"client\"") > 0) {
+          if (isConfigMode) stopConfigPortalKeepWifi();
         }
 
         // Cek jika server mengirim pembaruan konfigurasi jarak jauh (Remote OTA Config)
@@ -836,9 +962,9 @@ void handleHeartbeat() {
             ESP.restart();
           }
         }
+      } else {
+        Serial.printf("[HEARTBEAT GAGAL] HTTP %d -> %s\n", httpResponseCode, endpoint.c_str());
       }
-
-      http.end();
     }
   }
 }
@@ -942,31 +1068,21 @@ void processRegistration(String uidString) {
     return;
   }
 
-  WiFiClient client;
-  client.setTimeout(4000);
-  HTTPClient http;
-  http.setTimeout(4000);
-
-  http.begin(client, getCheckEndpoint());
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Api-Key", API_KEY);
-
   String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"rfid_uid\":\"" + uidString + "\"}";
-  int httpResponseCode = http.POST(payload);
+  String response = "";
+  int httpResponseCode = sendHttpPostJson(getCheckEndpoint(), payload, 8000, response);
 
   if (httpResponseCode > 0) {
-    String response = http.getString();
     Serial.println("[REGIS SCAN] Respon HTTP: " + String(httpResponseCode) + " -> " + response);
     displayMessage("UID Terdeteksi!", ("UID: " + uidString).substring(0, 16));
     playSukses();
     delay(2000);
   } else {
     Serial.printf("[REGIS] Error HTTP: %d\n", httpResponseCode);
-    displayError("Gagal Hubung", "Cek Server/IP");
+    displayError("Gagal Hubung", "Cek Server/Host");
     playGagalScan();
   }
 
-  http.end();
   delay(1000);
 }
 
@@ -979,28 +1095,18 @@ void processAttendance(String uidString) {
     return;
   }
 
-  WiFiClient client;
-  client.setTimeout(7000);
-  HTTPClient http;
-  http.setTimeout(7000);
-
-  http.begin(client, getApiEndpoint());
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Api-Key", API_KEY);
-
   String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"rfid_uid\":\"" + uidString + "\"}";
-  int httpResponseCode = http.POST(payload);
+  String response = "";
+  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 10000, response);
 
   if (httpResponseCode > 0) {
-    String response = http.getString();
     handleApiResponse(httpResponseCode, response);
   } else {
     Serial.printf("[ATTENDANCE] Error HTTP: %d\n", httpResponseCode);
-    displayError("Gagal Hubung", "Cek Server/IP");
+    displayError("Gagal Hubung", "Cek Server/Host");
     playGagalScan();
   }
 
-  http.end();
   delay(3000);
 }
 
@@ -1012,6 +1118,16 @@ void handleSerialCommands() {
 
     if (cmd == "PING") {
       Serial.println("PONG:ESP_READY");
+      return;
+    }
+
+    if (cmd == "AP" || cmd == "MODE_AP") {
+      startConfigPortal(true);
+      return;
+    }
+
+    if (cmd == "CLIENT" || cmd == "MODE_CLIENT") {
+      if (isConfigMode) stopConfigPortalKeepWifi();
       return;
     }
 
@@ -1094,26 +1210,20 @@ void loop() {
     dnsServer.processNextRequest();
     server.handleClient();
 
-    // Aturan Otomatis: Setelah 5 menit mode AP, ESP otomatis kembali ke mode client
+    // Aturan Otomatis: Setelah 5 menit mode AP, matikan AP tanpa memutus WiFi (jika AP+STA)
     if (millis() - apStartTime >= AP_TIMEOUT_MS) {
-      Serial.println("\n[AP TIMEOUT 5 MENIT] Waktu Mode AP telah habis. Beralih otomatis ke Mode Client...");
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("AP 5 Min Selesai");
-      lcd.setCursor(0, 1);
-      lcd.print("Ke Mode Client..");
-      delay(2000);
-
-      dnsServer.stop();
-      WiFi.softAPdisconnect(true);
-      isConfigMode = false;
-      connectWiFi();
+      Serial.println("\n[AP TIMEOUT 5 MENIT] Menutup Hotspot AP...");
+      stopConfigPortalKeepWifi();
     }
-    return;
-  }
 
-  // Melayani web config di background pada http://<IP_ESP>/
-  server.handleClient();
+    // Jika WiFi tetap terhubung (AP+STA), lanjutkan heartbeat & RFID scanning di loop!
+    if (!(isApKeepWifi && WiFi.status() == WL_CONNECTED)) {
+      return;
+    }
+  } else {
+    // Melayani web config di background pada http://<IP_ESP>/
+    server.handleClient();
+  }
 
   // Otomatis kembali ke Mode Absen jika dalam Mode Registrasi selama 5 menit tanpa aktivitas
   if (currentAppMode == "regis" && (millis() - regisModeStartTime >= REGIS_TIMEOUT_MS)) {

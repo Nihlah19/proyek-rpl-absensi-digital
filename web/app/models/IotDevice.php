@@ -12,6 +12,7 @@ class IotDevice extends Model {
             SELECT 
                 id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
                 pending_host, pending_ssid, pending_pass, last_scanned_uid, last_scan_time,
+                TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
                     WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
@@ -25,12 +26,35 @@ class IotDevice extends Model {
         return $this->db->single();
     }
 
+    public function getDeviceByIp($ip) {
+        $now = date('Y-m-d H:i:s');
+        $this->db->query("
+            SELECT 
+                id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
+                pending_host, pending_ssid, pending_pass, last_scanned_uid, last_scan_time,
+                TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
+                CASE
+                    WHEN last_seen IS NULL THEN 'offline'
+                    WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
+                    ELSE 'offline'
+                END AS iot_status
+            FROM iot_devices 
+            WHERE ip_address = :ip
+            ORDER BY last_seen DESC
+            LIMIT 1
+        ");
+        $this->db->bind(':now', $now);
+        $this->db->bind(':ip', $ip);
+        return $this->db->single();
+    }
+
     public function getAllDevices() {
         $now = date('Y-m-d H:i:s');
         $this->db->query("
             SELECT
                 id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
                 pending_host, pending_ssid, pending_pass, last_scanned_uid, last_scan_time,
+                TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
                     WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
