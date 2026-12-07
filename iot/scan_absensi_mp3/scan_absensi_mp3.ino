@@ -118,7 +118,7 @@ const unsigned long REGIS_TIMEOUT_MS = 300000; // 5 menit auto-revert ke Mode Ab
 
 // ================= NETWORK INTERVAL =================
 unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 10000; // 10 detik (sesuai batas maks 10s OTA Sync)
+const unsigned long heartbeatInterval = 5000; // 5 detik agar ganti mode & ping responsif via Cloud
 
 // ================= FORWARD DECLARATIONS =================
 void startConfigPortal(bool keepWifi = false);
@@ -914,7 +914,6 @@ void connectWiFi() {
 
     Serial.println("\n[WiFi] Connected! IP: " + ipStr);
     startLocalWebServer();
-    handleHeartbeat();
 
     lcd.clear();
     lcd.setCursor(0, 0);
@@ -923,7 +922,11 @@ void connectWiFi() {
     lcd.print(line2);
     delay(2000);
 
-    showStandby();
+    // Kirim heartbeat awal setelah menampilkan IP 2 detik agar status mode langsung sinkron
+    handleHeartbeat();
+    if (!isConfigMode) {
+      showStandby();
+    }
   } else {
     displayError("Gagal WiFi", "Mode AP (5 Menit)");
     Serial.println(F("\nGagal terhubung. Beralih ke Mode AP..."));
@@ -972,11 +975,38 @@ void handleHeartbeat() {
 
       if (httpResponseCode == 200) {
         Serial.println("[HEARTBEAT OK] 200 -> " + endpoint);
+        bool firstCloudConnect = !webPingConnected;
+        webPingConnected = true;
+
+        bool modeUpdated = false;
         // Sinkronisasi otomatis mode dari server web dashboard
         if (resp.indexOf("\"app_mode\":\"regis\"") > 0) {
-          if (currentAppMode != "regis") setAppMode("regis");
+          if (currentAppMode != "regis") {
+            setAppMode("regis");
+            modeUpdated = true;
+          }
         } else if (resp.indexOf("\"app_mode\":\"absen\"") > 0) {
-          if (currentAppMode != "absen") setAppMode("absen");
+          if (currentAppMode != "absen") {
+            setAppMode("absen");
+            modeUpdated = true;
+          }
+        }
+
+        // Konfirmasi ping dari dashboard Cloud -> tampilkan "Connected! Web Terhubung" di LCD
+        if (resp.indexOf("\"ping_ack\":true") > 0) {
+          Serial.println(F("[PING CLOUD ACK] Ping dari Dashboard Web diterima!"));
+          if (!isConfigMode) {
+            lcd.clear();
+            lcd.setCursor(0, 0);
+            lcd.print("Connected!");
+            lcd.setCursor(0, 1);
+            lcd.print("Web Terhubung");
+            playBuzzerBeep(1);
+            delay(1500);
+            showStandby();
+          }
+        } else if (firstCloudConnect && !modeUpdated && !isConfigMode) {
+          showStandby();
         }
 
         // Perintah remote buka/tutup Hotspot AP dari dashboard web tanpa memutus WiFi (AP+STA)
@@ -1305,9 +1335,6 @@ void setup() {
   delay(1000);
 
   connectWiFi();
-  if (!isConfigMode) {
-    showStandby();
-  }
 }
 
 void loop() {

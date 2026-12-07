@@ -163,6 +163,16 @@ class ApiController extends Controller {
             AppSetting::set('iot_cmd_mode_' . $device->id, '');
         }
 
+        // Cek apakah admin baru saja menekan tombol Cek Ping dari dashboard web
+        $pingAckRaw = AppSetting::get('iot_ping_ack_' . $device->id);
+        if (!empty($pingAckRaw)) {
+            $pingTs = (int)$pingAckRaw;
+            if ($pingTs > 0 && (time() - $pingTs) <= 120) {
+                $responseData['ping_ack'] = true;
+            }
+            AppSetting::set('iot_ping_ack_' . $device->id, '');
+        }
+
         // Cek jika admin mengubah konfigurasi jaringan dari dashboard admin (OTA remote config)
         if ($freshDevice && (!empty($freshDevice->pending_host) || !empty($freshDevice->pending_ssid) || !empty($freshDevice->pending_pass))) {
             $targetSsid = !empty($freshDevice->pending_ssid) ? $freshDevice->pending_ssid : ($freshDevice->wifi_ssid ?? '');

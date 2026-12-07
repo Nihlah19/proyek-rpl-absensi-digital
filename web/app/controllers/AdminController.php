@@ -214,6 +214,7 @@ class AdminController extends Controller {
 
             if ($device && $secsAgo !== null && $secsAgo <= 90) {
                 $reportedIp = (!empty($device->ip_address) && $device->ip_address !== '-') ? $device->ip_address : $cleanIp;
+                AppSetting::set('iot_ping_ack_' . $device->id, (string)time(), 'Konfirmasi ping ke LCD ESP via Cloud Heartbeat');
                 echo json_encode([
                     'success'     => true,
                     'status'      => 'connected',

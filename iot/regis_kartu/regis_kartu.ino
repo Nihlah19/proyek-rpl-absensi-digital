@@ -56,7 +56,7 @@ const char* AP_PASS = "12345678";
 
 // ================= NETWORK INTERVAL =================
 unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 10000; // 10 detik
+const unsigned long heartbeatInterval = 5000; // 5 detik
 
 // ================= FORWARD DECLARATIONS =================
 void startConfigPortal(bool keepWifi = false);
@@ -633,9 +633,6 @@ void connectWiFi() {
     Serial.println("\n[WiFi] Connected! IP: " + ipStr);
     startLocalWebServer();
 
-    // Segera kirim heartbeat awal ke server web agar IP baru langsung terdeteksi di dashboard web!
-    handleHeartbeat();
-
     lcd.clear();
     lcd.setCursor(0, 0);
     lcd.print("WiFi Terhubung!");
@@ -643,8 +640,11 @@ void connectWiFi() {
     lcd.print(line2);
     delay(2000);
 
-    // Tahan tampilan IP pada LCD sampai admin melakukan uji Ping dari web
-    showStandby();
+    // Segera kirim heartbeat awal ke server web agar status & LCD langsung beralih ke mode siap
+    handleHeartbeat();
+    if (!isConfigMode) {
+      showStandby();
+    }
   } else {
     displayError("Gagal WiFi", "Mode AP (5 Menit)");
     Serial.println("\nGagal terhubung. Memulai Mode Access Point (Auto Switch 5 Menit)...");
@@ -681,6 +681,23 @@ void handleHeartbeat() {
 
       if (httpResponseCode == 200) {
         Serial.println("Heartbeat terkirim (Status: 200) -> " + endpoint);
+        bool firstCloudConnect = !webPingConnected;
+        webPingConnected = true;
+
+        if (resp.indexOf("\"ping_ack\":true") > 0) {
+          Serial.println("\n[PING CLOUD ACK] Ping dari Dashboard Web diterima!");
+          if (!isConfigMode) {
+            lcd.clear();
+            lcd.setCursor(0, 0);
+            lcd.print("Connected!");
+            lcd.setCursor(0, 1);
+            lcd.print("Web Terhubung");
+            delay(1500);
+            showStandby();
+          }
+        } else if (firstCloudConnect && !isConfigMode) {
+          showStandby();
+        }
 
         if (resp.indexOf("\"switch_net_mode\":\"ap\"") > 0) {
           if (!isConfigMode) startConfigPortal(true);
@@ -881,9 +898,6 @@ void setup() {
   delay(1000);
 
   connectWiFi();
-  if (!isConfigMode) {
-    showStandby();
-  }
 }
 
 void loop() {
