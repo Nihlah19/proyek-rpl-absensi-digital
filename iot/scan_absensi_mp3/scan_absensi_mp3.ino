@@ -54,9 +54,10 @@
 #define I2C_SDA_PIN D2   // GPIO4  -> Pin SDA pada modul I2C LCD
 #define I2C_SCL_PIN D1   // GPIO5  -> Pin SCL pada modul I2C LCD
 
-// --- Pin Modul Suara DFPlayer Mini (SoftwareSerial) ---
-#define DFPLAYER_TX_PIN D8  // GPIO15 -> Ke Pin RX DFPlayer Mini (WAJIB pasang Resistor 1K Ohm)
-#define DFPLAYER_RX_PIN D0  // GPIO16 -> Ke Pin TX DFPlayer Mini
+// --- Pin Modul Suara DFPlayer Mini (SoftwareSerial Direct-TX) ---
+// Dipindah ke D0 (GPIO16) agar BEBAS boot-block! Pin D8 (GPIO15) adalah boot-strapping pin yang wajib LOW saat boot.
+#define DFPLAYER_TX_PIN D0  // GPIO16 -> Ke Pin RX DFPlayer Mini (Pasang Resistor 1K Ohm)
+#define DFPLAYER_RX_PIN -1  // Tidak dipakai (-1 = hemat RAM ~2.6KB; TX DFPlayer dibiarkan kosong)
 
 // --- Pin Indikator Tambahan (Opsional) ---
 #define BUZZER_PIN      -1  // Set ke pin (misal D0) jika memakai buzzer, atau -1 jika dinonaktifkan
@@ -120,7 +121,7 @@ const unsigned long REGIS_TIMEOUT_MS = 300000; // 5 menit auto-revert ke Mode Ab
 
 // ================= NETWORK INTERVAL =================
 unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 5000; // 5 detik agar ganti mode & ping responsif via Cloud
+const unsigned long heartbeatInterval = 8000; // 8 detik agar BearSSL & TiDB Cloud stabil tanpa tumpang tindih
 
 // ================= FORWARD DECLARATIONS =================
 void startConfigPortal(bool keepWifi = false);
@@ -184,6 +185,12 @@ String sanitizeHost(String h) {
       // Domain hosting publik (seperti www.absensmknu.web.id) otomatis memakai HTTPS
       h = "https://" + h;
     }
+  } else if (h.startsWith("http://") && !isIpOrLocalHost(h)) {
+    // Domain publik tersimpan di EEPROM sebagai http:// otomatis di-upgrade ke https://
+    h = "https://" + h.substring(7);
+  }
+  if (h.equalsIgnoreCase("https://absensmknu.web.id")) {
+    h = "https://www.absensmknu.web.id";
   }
   return h;
 }
@@ -250,6 +257,12 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
       client.setInsecure(); // Tanpa validasi CA bundle agar selalu kompatibel SSL cloud hosting
       client.setTimeout(timeoutMs);
       code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
+      if (code < 0) {
+        char sslErr[96] = {0};
+        int sslCode = client.getLastSSLError(sslErr, sizeof(sslErr));
+        Serial.printf("[SSL DIAG] err=%d (%s) | FreeHeap=%u B | RSSI=%d dBm\n",
+                      sslCode, sslErr[0] ? sslErr : "-", ESP.getFreeHeap(), WiFi.RSSI());
+      }
     } else {
       WiFiClient client;
       client.setTimeout(timeoutMs);
@@ -332,20 +345,17 @@ void playBuzzerBeep(int times) {
 void initAudioPlayer() {
   initBuzzer();
   
-  Serial.println(F("[AUDIO] Menghubungkan DFPlayer Mini pada pin SoftwareSerial (TX: D8, RX: D0)..."));
+  Serial.printf("[AUDIO] Menghubungkan DFPlayer Mini (TX: pin %d, RX: %d)...\n", DFPLAYER_TX_PIN, DFPLAYER_RX_PIN);
   dfPlayerSerial.begin(9600);
-  delay(1200); // Tunggu modul DFPlayer & MicroSD siap setelah power-on
+  delay(900); // Tunggu modul DFPlayer & MicroSD siap setelah power-on
 
-  // Coba inisialisasi dengan ACK terlebih dahulu (doReset = false agar cepat & stabil)
-  if (myDFPlayer.begin(dfPlayerSerial, true, false)) {
+  if (DFPLAYER_RX_PIN >= 0 && myDFPlayer.begin(dfPlayerSerial, true, false)) {
     dfPlayerReady = true;
     dfPlayerAckMode = true;
     Serial.println(F("[AUDIO OK] DFPlayer Mini siap digunakan (Mode 2-Arah ACK)!"));
   } else {
-    // Catatan ESP8266: Pin D0 (GPIO16) tidak mendukung interrupt RX SoftwareSerial & banyak DFPlayer baru
-    // (chip MH2024K / GD3200B) tidak mengirim balasan ACK -> gunakan Mode Direct TX 1-Arah!
-    Serial.println(F("[AUDIO INFO] ACK RX tidak diterima (normal pada pin D0/GPIO16 atau chip DFPlayer tanpa ACK)."));
-    Serial.println(F("[AUDIO OK] Mengaktifkan Mode Direct TX (perintah tetap dikirim lewat D8 ke pin RX DFPlayer)."));
+    // ESP8266 Direct TX 1-Arah: bebas bug interrupt RX / boot-block & kompatibel chip kloningan tanpa ACK
+    Serial.println(F("[AUDIO OK] Mengaktifkan Mode Direct TX (perintah dikirim lewat D0 ke pin RX DFPlayer)."));
     myDFPlayer.begin(dfPlayerSerial, false, false);
     dfPlayerReady = true;
     dfPlayerAckMode = false;
@@ -405,21 +415,7 @@ void playAudioError() {
 }
 
 // ================= WEB CONFIG & CAPTIVE PORTAL HANDLERS =================
-void handleRoot() {
-  int n = WiFi.scanNetworks();
-  String wifiOptions = "";
-  for (int i = 0; i < n; ++i) {
-    String ssidName = WiFi.SSID(i);
-    int rssi = WiFi.RSSI(i);
-    String selected = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
-    wifiOptions += "<option value='" + ssidName + "'" + selected + ">" + ssidName + " (" + String(rssi) + " dBm)</option>";
-  }
-
-  String currentHost = String(config.api_host);
-  String currentSsid = String(config.wifi_ssid);
-  String ipStatus = isConfigMode ? "192.168.4.1 (Access Point)" : WiFi.localIP().toString() + " (Terhubung)";
-
-  String html = R"rawliteral(
+const char PORTAL_HEAD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -449,47 +445,43 @@ void handleRoot() {
   <div class="header">
     <h2>ALAT ABSENSI & REGISTRASI</h2>
     <p>Presensi RFID & Modul Audio MP3</p>
-    <span class="badge">STATUS: )rawliteral" + ipStatus + R"rawliteral(</span>
-  </div>
+    <span class="badge">STATUS: )rawliteral";
 
-  <div class="info-box">
-    <strong>Device Code:</strong> )rawliteral" + String(DEVICE_CODE) + R"rawliteral(<br>
-    <strong>Host Server:</strong> )rawliteral" + currentHost + R"rawliteral(<br>
-    <strong>Mode Saat Ini:</strong> )rawliteral" + (currentAppMode == "regis" ? "<b style='color:#0284c7'>REGISTRASI KARTU BARU</b>" : "<b style='color:#0f7a4a'>SCAN ABSENSI HARIAN</b>") + R"rawliteral(<br>
-    <strong>Audio MP3:</strong> )rawliteral" + String(dfPlayerReady ? "DFPlayer Aktif (Folder: mp3absensi)" : "Buzzer Fallback") + R"rawliteral(
-  </div>
+void handleRoot() {
+  int n = WiFi.scanNetworks();
+  String wifiOptions = "";
+  for (int i = 0; i < n; ++i) {
+    String ssidName = WiFi.SSID(i);
+    int rssi = WiFi.RSSI(i);
+    String selected = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
+    wifiOptions += "<option value='" + ssidName + "'" + selected + ">" + ssidName + " (" + String(rssi) + " dBm)</option>";
+  }
 
-  <form action="/save" method="POST">
-    <div class="form-group">
-      <label>Pilih Jaringan WiFi</label>
-      <select id="wifi_select" onchange="if(this.value) document.getElementById('ssid').value=this.value;">
-        <option value="">-- Pilih Jaringan Sekitar --</option>
-        )rawliteral" + wifiOptions + R"rawliteral(
-      </select>
-    </div>
+  String currentHost = String(config.api_host);
+  String currentSsid = String(config.wifi_ssid);
+  String ipStatus = isConfigMode ? "192.168.4.1 (Access Point)" : WiFi.localIP().toString() + " (Terhubung)";
 
-    <div class="form-group">
-      <label>Nama WiFi (SSID)</label>
-      <input type="text" id="ssid" name="ssid" value=")rawliteral" + currentSsid + R"rawliteral(" required>
-    </div>
-
-    <div class="form-group">
-      <label>Password WiFi</label>
-      <input type="password" name="pass" placeholder="Biarkan kosong jika tanpa password">
-    </div>
-
-    <div class="form-group">
-      <label>IP Server Web / Host Domain</label>
-      <input type="text" name="host" value=")rawliteral" + currentHost + R"rawliteral(" required>
-      <div class="hint">Contoh Hosting: https://www.absensmknu.web.id | Lokal LAN: 192.168.1.50</div>
-    </div>
-
-    <button type="submit" class="btn">Simpan & Restart Alat</button>
-  </form>
-</div>
-</body>
-</html>
-)rawliteral";
+  String html;
+  html.reserve(2400);
+  html += FPSTR(PORTAL_HEAD_HTML);
+  html += ipStatus + F("</span></div><div class=\"info-box\"><strong>Device Code:</strong> ") + String(DEVICE_CODE)
+       + F("<br><strong>Host Server:</strong> ") + currentHost
+       + F("<br><strong>Mode Saat Ini:</strong> ")
+       + (currentAppMode == "regis" ? F("<b style='color:#0284c7'>REGISTRASI KARTU BARU</b>") : F("<b style='color:#0f7a4a'>SCAN ABSENSI HARIAN</b>"))
+       + F("<br><strong>Audio MP3:</strong> ")
+       + (dfPlayerReady ? F("DFPlayer Aktif (Pin TX D0)") : F("Buzzer Fallback"))
+       + F("</div><form action=\"/save\" method=\"POST\"><div class=\"form-group\"><label>Pilih Jaringan WiFi</label>"
+           "<select id=\"wifi_select\" onchange=\"if(this.value) document.getElementById('ssid').value=this.value;\">"
+           "<option value=\"\">-- Pilih Jaringan Sekitar --</option>")
+       + wifiOptions
+       + F("</select></div><div class=\"form-group\"><label>Nama WiFi (SSID)</label>"
+           "<input type=\"text\" id=\"ssid\" name=\"ssid\" value=\"") + currentSsid
+       + F("\" required></div><div class=\"form-group\"><label>Password WiFi</label>"
+           "<input type=\"password\" name=\"pass\" placeholder=\"Biarkan kosong jika tanpa password\"></div>"
+           "<div class=\"form-group\"><label>IP Server Web / Host Domain</label>"
+           "<input type=\"text\" name=\"host\" value=\"") + currentHost
+       + F("\" required><div class=\"hint\">Contoh Hosting: https://www.absensmknu.web.id | Lokal LAN: 192.168.1.50</div></div>"
+           "<button type=\"submit\" class=\"btn\">Simpan & Restart Alat</button></form></div></body></html>");
 
   server.send(200, "text/html", html);
 }
@@ -907,7 +899,9 @@ void connectWiFi() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   delay(100);
 
-  WiFi.begin(config.wifi_ssid, config.wifi_pass);
+  if (WiFi.status() != WL_CONNECTED || WiFi.SSID() != String(config.wifi_ssid)) {
+    WiFi.begin(config.wifi_ssid, config.wifi_pass);
+  }
   WiFi.setAutoReconnect(true);
 
   int attempts = 0;
@@ -982,7 +976,7 @@ void handleHeartbeat() {
       String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"ip_address\":\"" + WiFi.localIP().toString() + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\",\"wifi_mode\":\"" + wifiModeStr + "\"}";
       String resp = "";
 
-      int httpResponseCode = sendHttpPostJson(endpoint, payload, 6000, resp);
+      int httpResponseCode = sendHttpPostJson(endpoint, payload, 12000, resp);
       lastHeartbeat = millis();
 
       if (httpResponseCode == 200) {
@@ -1065,7 +1059,9 @@ void handleHeartbeat() {
           }
         }
       } else {
-        Serial.printf("[HEARTBEAT GAGAL] HTTP %d -> %s\n", httpResponseCode, endpoint.c_str());
+        Serial.printf("[HEARTBEAT GAGAL] HTTP %d -> %s | Resp: %s\n",
+                      httpResponseCode, endpoint.c_str(),
+                      resp.length() > 0 ? resp.substring(0, 120).c_str() : "(kosong)");
       }
     }
   }

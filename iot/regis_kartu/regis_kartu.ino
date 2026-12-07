@@ -56,7 +56,7 @@ const char* AP_PASS = "12345678";
 
 // ================= NETWORK INTERVAL =================
 unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 5000; // 5 detik
+const unsigned long heartbeatInterval = 8000; // 8 detik agar BearSSL & Cloud responsif without overlap
 
 // ================= FORWARD DECLARATIONS =================
 void startConfigPortal(bool keepWifi = false);
@@ -102,6 +102,11 @@ String sanitizeHost(String h) {
     } else {
       h = "https://" + h;
     }
+  } else if (h.startsWith("http://") && !isIpOrLocalHost(h)) {
+    h = "https://" + h.substring(7);
+  }
+  if (h.equalsIgnoreCase("https://absensmknu.web.id")) {
+    h = "https://www.absensmknu.web.id";
   }
   return h;
 }
@@ -160,6 +165,12 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
       client.setInsecure();
       client.setTimeout(timeoutMs);
       code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
+      if (code < 0) {
+        char sslErr[96] = {0};
+        int sslCode = client.getLastSSLError(sslErr, sizeof(sslErr));
+        Serial.printf("[SSL DIAG] err=%d (%s) | FreeHeap=%u B | RSSI=%d dBm\n",
+                      sslCode, sslErr[0] ? sslErr : "-", ESP.getFreeHeap(), WiFi.RSSI());
+      }
     } else {
       WiFiClient client;
       client.setTimeout(timeoutMs);
@@ -207,6 +218,12 @@ void loadConfig() {
     config.api_host[sizeof(config.api_host) - 1] = '\0';
     saveConfig();
   } else {
+    String cleanLoadedHost = sanitizeHost(String(config.api_host));
+    if (cleanLoadedHost != String(config.api_host)) {
+      strncpy(config.api_host, cleanLoadedHost.c_str(), sizeof(config.api_host));
+      config.api_host[sizeof(config.api_host) - 1] = '\0';
+      saveConfig();
+    }
     Serial.println("Konfigurasi dimuat dari EEPROM:");
     Serial.println("SSID : " + String(config.wifi_ssid));
     Serial.println("HOST : " + String(config.api_host));
@@ -214,21 +231,7 @@ void loadConfig() {
 }
 
 // ================= WEB CONFIG HANDLER =================
-void handleRoot() {
-  int n = WiFi.scanNetworks();
-  String wifiOptions = "";
-  for (int i = 0; i < n; ++i) {
-    String ssidName = WiFi.SSID(i);
-    int rssi = WiFi.RSSI(i);
-    String selected = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
-    wifiOptions += "<option value='" + ssidName + "'" + selected + ">" + ssidName + " (" + String(rssi) + " dBm)</option>";
-  }
-
-  String currentHost = String(config.api_host);
-  String currentSsid = String(config.wifi_ssid);
-  String ipStatus = isConfigMode ? "192.168.4.1 (Access Point)" : WiFi.localIP().toString() + " (Terhubung)";
-
-  String html = R"rawliteral(
+const char PORTAL_HEAD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="id">
 <head>
@@ -258,46 +261,42 @@ void handleRoot() {
   <div class="header">
     <h2>PENGATURAN ALAT RFID</h2>
     <p>Mode Registrasi Kartu</p>
-    <span class="badge">STATUS: )rawliteral" + ipStatus + R"rawliteral(</span>
-  </div>
+    <span class="badge">STATUS: )rawliteral";
 
-  <div class="info-box">
-    <strong>Alat:</strong> )rawliteral" + String(DEVICE_CODE) + R"rawliteral(<br>
-    <strong>IP Server Saat Ini:</strong> )rawliteral" + currentHost + R"rawliteral(
-  </div>
+void handleRoot() {
+  int n = WiFi.scanNetworks();
+  String wifiOptions = "";
+  for (int i = 0; i < n; ++i) {
+    String ssidName = WiFi.SSID(i);
+    int rssi = WiFi.RSSI(i);
+    String selected = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
+    wifiOptions += "<option value='" + ssidName + "'" + selected + ">" + ssidName + " (" + String(rssi) + " dBm)</option>";
+  }
 
-  <form action="/save" method="POST">
-    <div class="form-group">
-      <label>Pilih WiFi Sekitar</label>
-      <select id="wifi_select" onchange="if(this.value) document.getElementById('ssid').value=this.value;">
-        <option value="">-- Pilih Jaringan WiFi --</option>
-        )rawliteral" + wifiOptions + R"rawliteral(
-      </select>
-    </div>
+  String currentHost = String(config.api_host);
+  String currentSsid = String(config.wifi_ssid);
+  String ipStatus = isConfigMode ? "192.168.4.1 (Access Point)" : WiFi.localIP().toString() + " (Terhubung)";
 
-    <div class="form-group">
-      <label>Nama WiFi (SSID)</label>
-      <input type="text" id="ssid" name="ssid" value=")rawliteral" + currentSsid + R"rawliteral(" placeholder="Ketik nama WiFi jika tersembunyi" required>
-    </div>
-
-    <div class="form-group">
-      <label>Password WiFi</label>
-      <input type="password" name="pass" placeholder="Biarkan kosong jika tanpa password">
-      <div class="hint">Kosongkan jika WiFi tidak menggunakan password</div>
-    </div>
-
-    <div class="form-group">
-      <label>IP Server Laptop / Host</label>
-      <input type="text" name="host" value=")rawliteral" + currentHost + R"rawliteral(" placeholder="Contoh: 192.168.100.163 atau 192.168.1.50" required>
-      <div class="hint">Cukup isi IP Laptop/Server Anda (misal 192.168.1.50). 'http://' akan ditambahkan otomatis.</div>
-    </div>
-
-    <button type="submit" class="btn">Simpan & Restart Alat</button>
-  </form>
-</div>
-</body>
-</html>
-)rawliteral";
+  String html;
+  html.reserve(2400);
+  html += FPSTR(PORTAL_HEAD_HTML);
+  html += ipStatus + F("</span></div><div class=\"info-box\"><strong>Alat:</strong> ") + String(DEVICE_CODE)
+       + F("<br><strong>IP Server Saat Ini:</strong> ") + currentHost
+       + F("</div><form action=\"/save\" method=\"POST\"><div class=\"form-group\"><label>Pilih WiFi Sekitar</label>"
+           "<select id=\"wifi_select\" onchange=\"if(this.value) document.getElementById('ssid').value=this.value;\">"
+           "<option value=\"\">-- Pilih Jaringan WiFi --</option>")
+       + wifiOptions
+       + F("</select></div><div class=\"form-group\"><label>Nama WiFi (SSID)</label>"
+           "<input type=\"text\" id=\"ssid\" name=\"ssid\" value=\"") + currentSsid
+       + F("\" placeholder=\"Ketik nama WiFi jika tersembunyi\" required></div>"
+           "<div class=\"form-group\"><label>Password WiFi</label>"
+           "<input type=\"password\" name=\"pass\" placeholder=\"Biarkan kosong jika tanpa password\">"
+           "<div class=\"hint\">Kosongkan jika WiFi tidak menggunakan password</div></div>"
+           "<div class=\"form-group\"><label>IP Server Laptop / Host</label>"
+           "<input type=\"text\" name=\"host\" value=\"") + currentHost
+       + F("\" placeholder=\"Contoh: https://www.absensmknu.web.id atau 192.168.1.50\" required>"
+           "<div class=\"hint\">Domain cloud memakai https://, LAN memakai http://</div></div>"
+           "<button type=\"submit\" class=\"btn\">Simpan & Restart Alat</button></form></div></body></html>");
 
   server.send(200, "text/html", html);
 }
@@ -312,7 +311,8 @@ void handleSave() {
     newPass.trim();
     newHost = sanitizeHost(newHost);
 
-    strncpy(config.magic, "ABS1", sizeof(config.magic));
+    strncpy(config.magic, "ABS2", sizeof(config.magic));
+    config.magic[sizeof(config.magic) - 1] = '\0';
     strncpy(config.wifi_ssid, newSsid.c_str(), sizeof(config.wifi_ssid));
     if (newPass.length() > 0) {
       strncpy(config.wifi_pass, newPass.c_str(), sizeof(config.wifi_pass));
@@ -613,7 +613,9 @@ void connectWiFi() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP); // Nonaktifkan modem sleep
   delay(100);
 
-  WiFi.begin(config.wifi_ssid, config.wifi_pass);
+  if (WiFi.status() != WL_CONNECTED || WiFi.SSID() != String(config.wifi_ssid)) {
+    WiFi.begin(config.wifi_ssid, config.wifi_pass);
+  }
   WiFi.setAutoReconnect(true);
 
   int attempts = 0;
@@ -676,7 +678,7 @@ void handleHeartbeat() {
       String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"ip_address\":\"" + WiFi.localIP().toString() + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\",\"wifi_mode\":\"" + wifiModeStr + "\"}";
       String resp = "";
 
-      int httpResponseCode = sendHttpPostJson(endpoint, payload, 6000, resp);
+      int httpResponseCode = sendHttpPostJson(endpoint, payload, 12000, resp);
       lastHeartbeat = millis();
 
       if (httpResponseCode == 200) {
@@ -742,7 +744,8 @@ void handleHeartbeat() {
           }
         }
       } else {
-        Serial.println("Heartbeat gagal: " + String(httpResponseCode) + " -> " + endpoint);
+        Serial.println("Heartbeat gagal: " + String(httpResponseCode) + " -> " + endpoint
+                       + (resp.length() > 0 ? (" | Resp: " + resp.substring(0, 120)) : ""));
       }
     }
   }

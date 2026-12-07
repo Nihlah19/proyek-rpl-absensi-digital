@@ -7,7 +7,6 @@ class IotDevice extends Model {
     }
 
     public function getDeviceById($id) {
-        $now = date('Y-m-d H:i:s');
         $this->db->query("
             SELECT 
                 id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
@@ -15,19 +14,17 @@ class IotDevice extends Model {
                 TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
-                    WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
+                    WHEN last_seen >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 5 MINUTE) THEN 'online'
                     ELSE 'offline'
                 END AS iot_status
             FROM iot_devices 
             WHERE id = :id
         ");
-        $this->db->bind(':now', $now);
         $this->db->bind(':id', $id);
         return $this->db->single();
     }
 
     public function getDeviceByIp($ip) {
-        $now = date('Y-m-d H:i:s');
         $this->db->query("
             SELECT 
                 id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
@@ -35,7 +32,7 @@ class IotDevice extends Model {
                 TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
-                    WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
+                    WHEN last_seen >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 5 MINUTE) THEN 'online'
                     ELSE 'offline'
                 END AS iot_status
             FROM iot_devices 
@@ -43,13 +40,11 @@ class IotDevice extends Model {
             ORDER BY last_seen DESC
             LIMIT 1
         ");
-        $this->db->bind(':now', $now);
         $this->db->bind(':ip', $ip);
         return $this->db->single();
     }
 
     public function getAllDevices() {
-        $now = date('Y-m-d H:i:s');
         $this->db->query("
             SELECT
                 id, device_code, device_name, device_type, location, ip_address, status, app_mode, last_seen, wifi_ssid,
@@ -57,13 +52,12 @@ class IotDevice extends Model {
                 TIMESTAMPDIFF(SECOND, last_seen, CURRENT_TIMESTAMP) AS seconds_ago,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
-                    WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
+                    WHEN last_seen >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 5 MINUTE) THEN 'online'
                     ELSE 'offline'
                 END AS iot_status
             FROM iot_devices
             ORDER BY device_type, device_name
         ");
-        $this->db->bind(':now', $now);
         return $this->db->resultSet();
     }
 

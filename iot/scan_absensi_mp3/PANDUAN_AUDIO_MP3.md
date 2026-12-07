@@ -64,8 +64,8 @@ MicroSD (Root)
 | :--- | :--- | :--- |
 | **VCC** | **VU (5V) pada NodeMCU V3** *(atau jalur **5V eksternal**)* | ⚠️ **JANGAN colok ke `3V3` atau pin `RSV` (`NC`) di NodeMCU V2!** Jika memakai NodeMCU V2 Amica (tidak ada `VU`), ambil catu daya `5V` stabil dari adaptor/USB 5V dengan **GND terhubung bersama (Common Ground)**. |
 | **GND** | **GND** | Ground bersama (*common ground*) |
-| **RX** | **D8 (GPIO15)** | **Pasang Resistor 1K $\Omega$** antara `D8` dan `RX` DFPlayer. ⚠️ **JANGAN menukar `TX` DFPlayer ke `D8`!** Pin `D8` wajib `LOW` saat ESP boot; jika ditarik HIGH, ESP gagal menyala. |
-| **TX** | **D0 (GPIO16)** *(Opsional — boleh dilepas)* | Pin `D0` tidak mendukung interrupt RX pada ESP8266; firmware otomatis memakai Mode **Direct TX** sehingga kabel `TX` DFPlayer $\rightarrow$ `D0` tidak wajib. |
+| **RX** | **D0 (GPIO16)** | **Pasang Resistor 1K $\Omega$** antara `D0` dan `RX` DFPlayer. ⚠️ **JANGAN gunakan pin `D8` (`GPIO15`)!** Pin `D8` adalah boot-strapping pin wajib `LOW`; saat DFPlayer tersambung ke `D8`, pin `RX` DFPlayer menarik `D8` ke `HIGH` sehingga ESP gagal boot/mati total! |
+| **TX** | *(Biarkan kosong / tidak disambung)* | Firmware memakai Mode **Direct TX** (`DFPLAYER_RX_PIN = -1`), sehingga kabel `TX` DFPlayer tidak perlu dihubungkan dan bebas konflik boot. |
 | **SPK_1** | Pin Positif Speaker | Ke Speaker 3 Watt (4Ω - 8Ω) |
 | **SPK_2** | Pin Negatif Speaker | Ke Speaker 3 Watt (4Ω - 8Ω) |
 

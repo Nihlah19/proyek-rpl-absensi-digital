@@ -197,7 +197,7 @@ class AdminController extends Controller {
 
         // Jika web berjalan di Cloud Hosting (Vercel) dan target IP ESP adalah IP LAN Private (192.168.x.x / 10.x.x.x),
         // server cloud tidak dapat melakukan cURL ke jaringan lokal sekolah -> verifikasi via Cloud Heartbeat HTTPS dari ESP!
-        if ($this->isCloudHosting() && $this->isPrivateLanIp($cleanIp)) {
+        if ($this->isCloudHosting() && ($cleanIp === '' || $cleanIp === '-' || strtolower($cleanIp) === 'localhost' || $this->isPrivateLanIp($cleanIp))) {
             $device = $deviceId > 0 ? $iotModel->getDeviceById($deviceId) : null;
             if (!$device) {
                 $device = $iotModel->getDeviceByIp($cleanIp);
@@ -427,11 +427,15 @@ class AdminController extends Controller {
         $pass = trim($_POST['pass'] ?? '');
         $host = trim($_POST['host'] ?? '');
 
-        // Normalisasi host ESP: selalu skema http://host[:port] tanpa subfolder
+        // Normalisasi host ESP: domain cloud otomatis https://, IP LAN/localhost otomatis http://
         if (!empty($host)) {
             $host = preg_replace('#/(AbsensiRFID|web|public).*#i', '', $host);
             if (!str_starts_with($host, 'http://') && !str_starts_with($host, 'https://')) {
-                $host = 'http://' . $host;
+                $rawHostOnly = strtolower(explode(':', explode('/', $host)[0])[0]);
+                $isLocalHost = in_array($rawHostOnly, ['localhost', '127.0.0.1'], true)
+                    || str_ends_with($rawHostOnly, '.local')
+                    || filter_var($rawHostOnly, FILTER_VALIDATE_IP) !== false;
+                $host = ($isLocalHost ? 'http://' : 'https://') . $host;
             }
             $host = rtrim($host, '/');
         }
