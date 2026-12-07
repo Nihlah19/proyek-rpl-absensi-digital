@@ -62,12 +62,17 @@ MicroSD (Root)
 ### A. DFPlayer Mini ke ESP8266 NodeMCU
 | Pin DFPlayer Mini | Pin ESP8266 NodeMCU | Keterangan |
 | :--- | :--- | :--- |
-| **VCC** | **VU (5V)** | Disarankan catu daya 5V yang stabil / adaptor eksternal |
+| **VCC** | **VU (5V) pada NodeMCU V3** *(atau jalur **5V eksternal**)* | ⚠️ **JANGAN colok ke `3V3` atau pin `RSV` (`NC`) di NodeMCU V2!** Jika memakai NodeMCU V2 Amica (tidak ada `VU`), ambil catu daya `5V` stabil dari adaptor/USB 5V dengan **GND terhubung bersama (Common Ground)**. |
 | **GND** | **GND** | Ground bersama (*common ground*) |
-| **RX** | **D8 (GPIO15)** | **Wajib pasang Resistor 1K Ohm** antara D8 dan pin RX DFPlayer untuk meredam noise |
-| **TX** | **D0 (GPIO16)** | Terhubung langsung ke pin D0 (SoftwareSerial RX) |
+| **RX** | **D8 (GPIO15)** | **Pasang Resistor 1K $\Omega$** antara `D8` dan `RX` DFPlayer. ⚠️ **JANGAN menukar `TX` DFPlayer ke `D8`!** Pin `D8` wajib `LOW` saat ESP boot; jika ditarik HIGH, ESP gagal menyala. |
+| **TX** | **D0 (GPIO16)** *(Opsional — boleh dilepas)* | Pin `D0` tidak mendukung interrupt RX pada ESP8266; firmware otomatis memakai Mode **Direct TX** sehingga kabel `TX` DFPlayer $\rightarrow$ `D0` tidak wajib. |
 | **SPK_1** | Pin Positif Speaker | Ke Speaker 3 Watt (4Ω - 8Ω) |
 | **SPK_2** | Pin Negatif Speaker | Ke Speaker 3 Watt (4Ω - 8Ω) |
+
+> **Penting tentang Lampu LED DFPlayer Mini & Cek Hardware:**
+> 1. Modul DFPlayer Mini **TIDAK memiliki LED indikator Power** — lampu LED biru/merah pada modul **hanya menyala ketika file MP3 sedang diputar** (`BUSY` LED), bukan saat standby.
+> 2. **Tes Cepat DFPlayer Tanpa ESP:** Hubungkan `VCC` (5V), `GND`, Speaker, dan MicroSD FAT32, lalu **sentuhkan pin `IO_1` ke `GND` sesaat ($\pm 0.2$ detik)** dengan kabel jumper. Jika LED menyala dan berbunyi $\rightarrow$ modul DFPlayer, speaker, dan MicroSD sehat. Jika tetap gelap dan bisu $\rightarrow$ cek tegangan 5V pada pin `VCC`/`GND` atau format MicroSD (**FAT32**).
+> 3. **Folder MicroSD:** Chip DFPlayer hanya membaca folder bernama angka **`01/`** (`001.mp3`, `002.mp3`, `003.mp3`) untuk `AUDIO_MODE 1`, **`MP3/`** untuk `AUDIO_MODE 2`, atau urutan global (termasuk folder `mp3absensi/`) dengan `AUDIO_MODE 3` / `TEST_PLAY_RAW_1`.
 
 ---
 
@@ -112,5 +117,7 @@ Anda dapat menguji ketiga suara tanpa harus menempelkan kartu fisik RFID:
    * Ketik **`TEST_AUDIO_1`** lalu tekan Enter $\rightarrow$ Menjalankan suara **`0001.mp3`** (Hadir Berhasil).
    * Ketik **`TEST_AUDIO_2`** lalu tekan Enter $\rightarrow$ Menjalankan suara **`0002.mp3`** (Sudah Absen, tidak perlu scan lagi).
    * Ketik **`TEST_AUDIO_3`** lalu tekan Enter $\rightarrow$ Menjalankan suara **`0003.mp3`** (Kartu Belum Didaftarkan).
+   * Ketik **`TEST_PLAY_RAW_1`** lalu tekan Enter $\rightarrow$ Memutar file ke-1 secara global (`play(1)`), berguna jika di MicroSD hanya ada folder `mp3absensi/`.
+   * Ketik **`AUDIO_MODE 3`** lalu tekan Enter $\rightarrow$ Mengubah mode pemutar (`1`=folder `01/`, `2`=folder `MP3/`, `3`=urutan FAT/folder `mp3absensi/`).
    * Ketik **`HOST https://www.absensmknu.web.id`** lalu tekan Enter $\rightarrow$ Mengatur alamat host server hosting/HTTPS secara instan.
    * Ketik **`GET_INFO`** lalu tekan Enter $\rightarrow$ Menampilkan status modul suara (`"audio_mp3":"ready"`), host, dan URL heartbeat aktif.

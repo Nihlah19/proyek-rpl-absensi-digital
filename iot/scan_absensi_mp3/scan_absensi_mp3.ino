@@ -69,10 +69,12 @@ bool dfPlayerReady = false;
 int audioVolume = 28; // Skala volume suara 0 s.d. 30
 
 // Mode pemutaran audio pada MicroSD:
-// 1 = playFolder(1, track) -> Memutar file 000x.mp3 di folder 'mp3absensi' atau '01'
-// 2 = playMp3Folder(track) -> Memutar file 000x.mp3 di folder 'MP3'
-// 3 = play(track)          -> Memutar file di root MicroSD
+// 1 = playFolder(1, track) -> Memutar file 001/0001.mp3 di folder '01'
+// 2 = playMp3Folder(track) -> Memutar file 0001.mp3 di folder 'MP3'
+// 3 = play(track)          -> Memutar urut FAT global (cocok jika hanya ada folder 'mp3absensi')
 #define AUDIO_PLAY_MODE 1
+int audioPlayMode = AUDIO_PLAY_MODE;
+bool dfPlayerAckMode = false;
 
 // ================= DISPLAY (AUTO-DETECT 0x27 / 0x3F) =================
 LiquidCrystal_I2C lcd27(0x27, 16, 2);
@@ -332,40 +334,50 @@ void initAudioPlayer() {
   
   Serial.println(F("[AUDIO] Menghubungkan DFPlayer Mini pada pin SoftwareSerial (TX: D8, RX: D0)..."));
   dfPlayerSerial.begin(9600);
-  delay(300);
+  delay(1200); // Tunggu modul DFPlayer & MicroSD siap setelah power-on
 
-  if (!myDFPlayer.begin(dfPlayerSerial)) {
-    Serial.println(F("[AUDIO WARNING] DFPlayer Mini tidak terdeteksi / MicroSD belum terpasang."));
-    Serial.println(F("[AUDIO INFO] Sistem tetap berjalan normal dengan tampilan LCD."));
-    dfPlayerReady = false;
-  } else {
+  // Coba inisialisasi dengan ACK terlebih dahulu (doReset = false agar cepat & stabil)
+  if (myDFPlayer.begin(dfPlayerSerial, true, false)) {
     dfPlayerReady = true;
-    Serial.println(F("[AUDIO OK] DFPlayer Mini siap digunakan!"));
-    myDFPlayer.setTimeOut(500);
-    myDFPlayer.volume(audioVolume); // Volume 0 s.d. 30
-    myDFPlayer.EQ(DFPLAYER_EQ_NORMAL);
-    myDFPlayer.outputDevice(DFPLAYER_DEVICE_SD);
-    delay(200);
+    dfPlayerAckMode = true;
+    Serial.println(F("[AUDIO OK] DFPlayer Mini siap digunakan (Mode 2-Arah ACK)!"));
+  } else {
+    // Catatan ESP8266: Pin D0 (GPIO16) tidak mendukung interrupt RX SoftwareSerial & banyak DFPlayer baru
+    // (chip MH2024K / GD3200B) tidak mengirim balasan ACK -> gunakan Mode Direct TX 1-Arah!
+    Serial.println(F("[AUDIO INFO] ACK RX tidak diterima (normal pada pin D0/GPIO16 atau chip DFPlayer tanpa ACK)."));
+    Serial.println(F("[AUDIO OK] Mengaktifkan Mode Direct TX (perintah tetap dikirim lewat D8 ke pin RX DFPlayer)."));
+    myDFPlayer.begin(dfPlayerSerial, false, false);
+    dfPlayerReady = true;
+    dfPlayerAckMode = false;
   }
+
+  myDFPlayer.setTimeOut(500);
+  myDFPlayer.outputDevice(DFPLAYER_DEVICE_SD);
+  delay(150);
+  myDFPlayer.EQ(DFPLAYER_EQ_NORMAL);
+  delay(80);
+  myDFPlayer.volume(audioVolume); // Volume 0 s.d. 30
+  delay(100);
 }
 
-// Pemutar berkas MP3 dari folder mp3absensi pada kartu MicroSD
+// Pemutar berkas MP3 dari kartu MicroSD
 void playMp3Voice(int trackNumber) {
   if (dfPlayerReady) {
-    Serial.printf("[AUDIO PLAY] Memutar suara 000%d.mp3 dari folder mp3absensi\n", trackNumber);
+    Serial.printf("[AUDIO PLAY] Memutar track #%d (audioPlayMode=%d, ACK=%s)\n",
+                  trackNumber, audioPlayMode, dfPlayerAckMode ? "ON" : "DIRECT-TX");
     myDFPlayer.volume(audioVolume);
-    delay(30);
+    delay(40);
 
-#if AUDIO_PLAY_MODE == 1
-    // Folder 1 (Folder mp3absensi atau folder 01)
-    myDFPlayer.playFolder(1, trackNumber);
-#elif AUDIO_PLAY_MODE == 2
-    // Folder MP3
-    myDFPlayer.playMp3Folder(trackNumber);
-#else
-    // Root MicroSD
-    myDFPlayer.play(trackNumber);
-#endif
+    if (audioPlayMode == 2) {
+      // Folder MP3 (MP3/0001.mp3 .. MP3/0003.mp3)
+      myDFPlayer.playMp3Folder(trackNumber);
+    } else if (audioPlayMode == 3) {
+      // Pemutaran global sesuai urutan salin FAT (cocok bila MicroSD hanya berisi folder mp3absensi)
+      myDFPlayer.play(trackNumber);
+    } else {
+      // Folder angka 01 (01/001.mp3 .. 01/003.mp3 atau 0001.mp3 .. 0003.mp3)
+      myDFPlayer.playFolder(1, trackNumber);
+    }
   } else {
     Serial.printf("[AUDIO FALLBACK] DFPlayer tidak aktif, membunyikan buzzer respon #%d\n", trackNumber);
     playBuzzerBeep(trackNumber);
@@ -1245,6 +1257,21 @@ void handleSerialCommands() {
     if (cmd == "TEST_AUDIO_3") {
       Serial.println(F("Testing 0003.mp3 (Kartu Belum Terdaftar)..."));
       playAudioKartuTidakTerdaftar();
+      return;
+    }
+    if (cmd == "TEST_PLAY_RAW_1") {
+      Serial.println(F("Testing myDFPlayer.play(1) langsung berdasarkan urutan file di MicroSD..."));
+      myDFPlayer.volume(audioVolume);
+      delay(40);
+      myDFPlayer.play(1);
+      return;
+    }
+    if (cmd.startsWith("AUDIO_MODE ")) {
+      int m = cmd.substring(11).toInt();
+      if (m >= 1 && m <= 3) {
+        audioPlayMode = m;
+        Serial.printf("OK:AUDIO_PLAY_MODE=%d (1=folder 01, 2=folder MP3, 3=urut global/mp3absensi)\n", audioPlayMode);
+      }
       return;
     }
     if (cmd == "GET_INFO") {
