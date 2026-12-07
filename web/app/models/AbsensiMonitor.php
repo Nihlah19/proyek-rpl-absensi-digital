@@ -122,20 +122,18 @@ class AbsensiMonitor extends Model {
     }
 
     public function getStatusIotDevices() {
-        $now = date('Y-m-d H:i:s');
         $this->db->query("
             SELECT
                 id, device_code, device_name, device_type, location, ip_address, status, last_seen, wifi_ssid,
                 pending_host, pending_ssid,
                 CASE
                     WHEN last_seen IS NULL THEN 'offline'
-                    WHEN last_seen >= DATE_SUB(:now, INTERVAL 5 MINUTE) THEN 'online'
+                    WHEN last_seen >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 5 MINUTE) THEN 'online'
                     ELSE 'offline'
                 END AS iot_status
             FROM iot_devices
             ORDER BY device_type, device_name
         ");
-        $this->db->bind(':now', $now);
         return $this->db->resultSet();
     }
 

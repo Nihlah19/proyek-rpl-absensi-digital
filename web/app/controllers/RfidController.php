@@ -120,8 +120,9 @@ class RfidController extends Controller {
         $db = new Database();
         $db->query("SELECT id, device_code, ip_address, app_mode, last_scanned_uid, last_scan_time 
                     FROM iot_devices 
-                    WHERE device_code = 'ESP32_RFID_001' 
-                      AND last_scan_time >= DATE_SUB(NOW(), INTERVAL 60 SECOND)");
+                    WHERE last_scan_time >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 60 SECOND)
+                    ORDER BY (device_code = 'ESP32_RFID_001') DESC, last_scan_time DESC
+                    LIMIT 1");
         $result = $db->single();
 
         if ($result && !empty($result->last_scanned_uid)) {

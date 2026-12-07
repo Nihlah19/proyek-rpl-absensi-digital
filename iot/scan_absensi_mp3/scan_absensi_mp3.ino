@@ -70,10 +70,10 @@ bool dfPlayerReady = false;
 int audioVolume = 28; // Skala volume suara 0 s.d. 30
 
 // Mode pemutaran audio pada MicroSD:
-// 1 = playFolder(1, track) -> Memutar file 001/0001.mp3 di folder '01'
-// 2 = playMp3Folder(track) -> Memutar file 0001.mp3 di folder 'MP3'
-// 3 = play(track)          -> Memutar urut FAT global (cocok jika hanya ada folder 'mp3absensi')
-#define AUDIO_PLAY_MODE 1
+// 1 = playFolder(1, track) -> Memutar file 01/001.mp3 .. 01/003.mp3 (wajib folder bernama '01')
+// 2 = playMp3Folder(track) -> Memutar file MP3/0001.mp3 .. MP3/0003.mp3 (wajib folder bernama 'MP3')
+// 3 = play(track)          -> Memutar urut FAT global (kompatibel folder 'mp3absensi', 'MP3', '01', maupun root!)
+#define AUDIO_PLAY_MODE 3
 int audioPlayMode = AUDIO_PLAY_MODE;
 bool dfPlayerAckMode = false;
 
@@ -254,6 +254,7 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
 
     if (targetUrl.startsWith("https://")) {
       WiFiClientSecure client;
+      client.setClientRSACert(nullptr, nullptr); // Workaround bug Core ESP8266 2.7.2/2.7.3 agar _chain/_sk tidak berisi sampah stack
       client.setInsecure(); // Tanpa validasi CA bundle agar selalu kompatibel SSL cloud hosting
       client.setTimeout(timeoutMs);
       code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
@@ -345,9 +346,10 @@ void playBuzzerBeep(int times) {
 void initAudioPlayer() {
   initBuzzer();
   
-  Serial.printf("[AUDIO] Menghubungkan DFPlayer Mini (TX: pin %d, RX: %d)...\n", DFPLAYER_TX_PIN, DFPLAYER_RX_PIN);
+  Serial.printf("[AUDIO] Menghubungkan DFPlayer Mini (TX: pin %d, RX: %d, Mode: %d)...\n",
+                DFPLAYER_TX_PIN, DFPLAYER_RX_PIN, audioPlayMode);
   dfPlayerSerial.begin(9600);
-  delay(900); // Tunggu modul DFPlayer & MicroSD siap setelah power-on
+  delay(1200); // Tunggu modul DFPlayer & MicroSD siap setelah power-on
 
   if (DFPLAYER_RX_PIN >= 0 && myDFPlayer.begin(dfPlayerSerial, true, false)) {
     dfPlayerReady = true;
@@ -361,13 +363,14 @@ void initAudioPlayer() {
     dfPlayerAckMode = false;
   }
 
+  delay(200);
   myDFPlayer.setTimeOut(500);
-  myDFPlayer.outputDevice(DFPLAYER_DEVICE_SD);
-  delay(150);
-  myDFPlayer.EQ(DFPLAYER_EQ_NORMAL);
-  delay(80);
+  // Hindari outputDevice(SD) berulang agar chip DFPlayer kloningan (MH2024K/GD3200B) tidak me-reset SD dan mengabaikan volume
   myDFPlayer.volume(audioVolume); // Volume 0 s.d. 30
+  delay(150);
+  myDFPlayer.enableDAC();
   delay(100);
+  Serial.println(F("[AUDIO INFO] Wiring: VCC->VU(5V), GND->GND, RX DFPlayer->1K->D0 | Ketik TEST_AUDIO_1 di Serial untuk tes suara."));
 }
 
 // Pemutar berkas MP3 dari kartu MicroSD
@@ -376,17 +379,17 @@ void playMp3Voice(int trackNumber) {
     Serial.printf("[AUDIO PLAY] Memutar track #%d (audioPlayMode=%d, ACK=%s)\n",
                   trackNumber, audioPlayMode, dfPlayerAckMode ? "ON" : "DIRECT-TX");
     myDFPlayer.volume(audioVolume);
-    delay(40);
+    delay(60);
 
     if (audioPlayMode == 2) {
       // Folder MP3 (MP3/0001.mp3 .. MP3/0003.mp3)
       myDFPlayer.playMp3Folder(trackNumber);
-    } else if (audioPlayMode == 3) {
-      // Pemutaran global sesuai urutan salin FAT (cocok bila MicroSD hanya berisi folder mp3absensi)
-      myDFPlayer.play(trackNumber);
-    } else {
-      // Folder angka 01 (01/001.mp3 .. 01/003.mp3 atau 0001.mp3 .. 0003.mp3)
+    } else if (audioPlayMode == 1) {
+      // Folder angka 01 (01/001.mp3 .. 01/003.mp3)
       myDFPlayer.playFolder(1, trackNumber);
+    } else {
+      // Mode 3 (Default): Pemutaran global sesuai urutan FAT (kompatibel folder 'mp3absensi', 'MP3', '01', maupun root)
+      myDFPlayer.play(trackNumber);
     }
   } else {
     Serial.printf("[AUDIO FALLBACK] DFPlayer tidak aktif, membunyikan buzzer respon #%d\n", trackNumber);
@@ -1197,7 +1200,7 @@ void processAttendance(String uidString) {
 
   String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"rfid_uid\":\"" + uidString + "\"}";
   String response = "";
-  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 10000, response);
+  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 15000, response);
 
   if (httpResponseCode > 0) {
     handleApiResponse(httpResponseCode, response);

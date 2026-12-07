@@ -184,6 +184,7 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
 
     if (targetUrl.startsWith("https://")) {
       WiFiClientSecure client;
+      client.setClientRSACert(nullptr, nullptr); // Workaround bug Core ESP8266 2.7.2/2.7.3 agar _chain/_sk tidak berisi sampah stack
       client.setInsecure();
       client.setTimeout(timeoutMs);
       code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
@@ -1124,7 +1125,7 @@ void processAttendance(String uidString) {
 
   String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"rfid_uid\":\"" + uidString + "\"}";
   String response = "";
-  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 10000, response);
+  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 15000, response);
 
   if (httpResponseCode > 0) {
     handleApiResponse(httpResponseCode, response);

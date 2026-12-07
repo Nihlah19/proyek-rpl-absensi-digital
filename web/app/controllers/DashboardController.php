@@ -489,9 +489,13 @@ class DashboardController extends Controller {
             $dataUpdate['pending_pass'] = $remote_pass;
         }
         if (!empty($remote_host)) {
-            // Normalisasi host
+            $remote_host = preg_replace('#/(AbsensiRFID|web|public).*#i', '', $remote_host);
             if (!str_starts_with($remote_host, 'http://') && !str_starts_with($remote_host, 'https://')) {
-                $remote_host = 'http://' . $remote_host;
+                $rawHostOnly = strtolower(explode(':', explode('/', $remote_host)[0])[0]);
+                $isLocalHost = in_array($rawHostOnly, ['localhost', '127.0.0.1'], true)
+                    || str_ends_with($rawHostOnly, '.local')
+                    || filter_var($rawHostOnly, FILTER_VALIDATE_IP) !== false;
+                $remote_host = ($isLocalHost ? 'http://' : 'https://') . $remote_host;
             }
             $remote_host = rtrim($remote_host, '/');
             $dataUpdate['pending_host'] = $remote_host;
@@ -582,11 +586,20 @@ class DashboardController extends Controller {
         AuthHelper::checkRole(['admin']);
         header('Content-Type: application/json');
         
-        $localIp = gethostbyname(gethostname());
-        if ($localIp === '127.0.0.1' || empty($localIp)) {
-            $localIp = $_SERVER['SERVER_ADDR'] ?? '127.0.0.1';
+        $baseClean = preg_replace('#/(AbsensiRFID|web|public).*#i', '', rtrim(BASEURL, '/'));
+        $baseHostOnly = strtolower((string)(parse_url($baseClean, PHP_URL_HOST) ?? ''));
+        $isLocalLoopback = in_array($baseHostOnly, ['localhost', '127.0.0.1', '::1', ''], true);
+
+        if (!$isLocalLoopback) {
+            $localIp = $baseHostOnly;
+            $host = $baseClean;
+        } else {
+            $localIp = gethostbyname(gethostname());
+            if ($localIp === '127.0.0.1' || empty($localIp)) {
+                $localIp = $_SERVER['SERVER_ADDR'] ?? '127.0.0.1';
+            }
+            $host = 'http://' . $localIp;
         }
-        $host = 'http://' . $localIp;
 
         echo json_encode([
             'success'     => true,

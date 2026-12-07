@@ -31,6 +31,11 @@
     $fullApiEndpoint = $data['fullApiEndpoint'] ?? (rtrim(BASEURL, '/') . '/api/iot/attendance/student');
     $heartbeatEndpoint = $data['heartbeatEndpoint'] ?? (rtrim(BASEURL, '/') . '/api/iot/heartbeat');
     $isLocalhost = (strpos(BASEURL, 'localhost') !== false || strpos(BASEURL, '127.0.0.1') !== false);
+    $activeDevSecsAgo = ($activeDevice && isset($activeDevice->seconds_ago) && $activeDevice->seconds_ago !== null)
+        ? max(0, (int)$activeDevice->seconds_ago)
+        : 9999;
+    $isRealtimeOnline = ($activeDevice && $activeDevice->iot_status === 'online' && $activeDevSecsAgo <= 90);
+    $activeAppMode = $activeDevice ? ($activeDevice->app_mode ?? 'absen') : 'absen';
     ?>
 
     <!-- ═══════════════════════════════════════════════════════════════════════ -->
@@ -133,12 +138,28 @@
                 <!-- Info Box Tampilan LCD Sederhana & Bersih -->
                 <div class="p-3.5 sm:p-4 bg-slate-50 dark:bg-slate-900/60 rounded-xl border border-slate-200 dark:border-slate-700 font-mono text-xs space-y-2 overflow-hidden">
                     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700/80 pb-2 text-slate-700 dark:text-slate-200 min-w-0" id="lcdPreviewLine1">
-                        <span class="break-words">IP ESP (Client):</span>
-                        <span class="text-[10px] text-slate-400 font-sans font-bold shrink-0">STANDBY</span>
+                        <?php if ($isRealtimeOnline && $activeAppMode === 'regis'): ?>
+                            <span class="break-words">MODE REGISTRASI</span>
+                            <span class="text-[10px] text-amber-600 dark:text-amber-400 font-sans font-bold shrink-0">REGIS</span>
+                        <?php elseif ($isRealtimeOnline): ?>
+                            <span class="break-words">Sistem Absensi</span>
+                            <span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-sans font-bold shrink-0">READY</span>
+                        <?php else: ?>
+                            <span class="break-words">IP ESP (Client):</span>
+                            <span class="text-[10px] text-slate-400 font-sans font-bold shrink-0">STANDBY</span>
+                        <?php endif; ?>
                     </div>
                     <div class="flex flex-wrap items-center justify-between gap-2 text-slate-800 dark:text-slate-100 font-bold min-w-0" id="lcdPreviewLine2">
-                        <span class="break-all">IP: <?= htmlspecialchars($activeIp ?: '192.168.1.15') ?></span>
-                        <span class="text-[10px] text-slate-400 shrink-0"><i class="fa-solid fa-wifi text-[10px]"></i></span>
+                        <?php if ($isRealtimeOnline && $activeAppMode === 'regis'): ?>
+                            <span class="break-all">Tempel Krtu Baru</span>
+                            <span class="text-[10px] text-amber-500 shrink-0"><i class="fa-solid fa-id-card text-[10px]"></i></span>
+                        <?php elseif ($isRealtimeOnline): ?>
+                            <span class="break-all">Tempelkan Kartu</span>
+                            <span class="text-[10px] text-emerald-500 shrink-0"><i class="fa-solid fa-wifi text-[10px]"></i></span>
+                        <?php else: ?>
+                            <span class="break-all">IP: <?= htmlspecialchars($activeIp ?: '192.168.1.15') ?></span>
+                            <span class="text-[10px] text-slate-400 shrink-0"><i class="fa-solid fa-wifi text-[10px]"></i></span>
+                        <?php endif; ?>
                     </div>
                 </div>
 
@@ -277,7 +298,7 @@
                 <span class="truncate">Log Diagnostik Jaringan & Aktivitas IoT</span>
             </div>
             <div class="flex items-center gap-2 shrink-0">
-                <span class="text-[11px] text-slate-400 font-mono" id="logCountBadge">0 entri</span>
+                <span class="text-[11px] text-slate-400 font-mono" id="logCountBadge">1 entri</span>
                 <button type="button" onclick="clearConsoleLog()" class="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 font-medium px-2 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer">
                     Bersihkan Log
                 </button>
@@ -495,15 +516,17 @@ async function checkIfConnectedToClient() {
     if (btn) btn.disabled = false;
 
     const dev = allDevices.find(d => d.id == currentDeviceId);
-    if (dev && (dev.iot_status === 'online' || (dev.ip_address && dev.ip_address !== '-' && dev.ip_address !== '0.0.0.0' && dev.ip_address !== '192.168.4.1'))) {
-        logToConsole(`ESP terdeteksi sudah berhasil masuk Mode Client dengan IP: ${dev.ip_address}!`, 'success');
-        alert(`ESP Berhasil Terhubung ke Wi-Fi!\nIP Mikrokontroler: ${dev.ip_address}\n\nHalaman akan otomatis beralih ke Mode Client.`);
+    const secsAgo = (dev && dev.seconds_ago !== undefined && dev.seconds_ago !== null) ? parseInt(dev.seconds_ago, 10) : 9999;
+    const isFreshOnline = Boolean(dev && dev.iot_status === 'online' && secsAgo <= 90 && dev.ip_address && dev.ip_address !== '-' && dev.ip_address !== '0.0.0.0' && dev.ip_address !== '192.168.4.1');
+    if (isFreshOnline) {
+        logToConsole(`ESP terdeteksi online di Mode Client dengan IP: ${dev.ip_address} (Heartbeat ${Math.max(0, secsAgo)}d lalu).`, 'success');
+        alert(`ESP Terhubung ke Wi-Fi!\nIP Mikrokontroler: ${dev.ip_address}\nHeartbeat terakhir: ${Math.max(0, secsAgo)} detik lalu.\n\nHalaman akan otomatis beralih ke Mode Client.`);
         switchIotMode('client');
         const inputIp = document.getElementById('inputEspIp');
         if (inputIp) inputIp.value = dev.ip_address;
         pingEspDevice(false);
     } else {
-        alert("ESP belum terdeteksi online di Wi-Fi router. Jika baru saja klik Simpan di portal 192.168.4.1, mohon tunggu beberapa detik hingga ESP selesai menyambung, lalu klik tombol ini lagi.");
+        alert("ESP belum terdeteksi online (Heartbeat HTTPS baru belum masuk). Jika baru saja mengirim konfigurasi AP atau mengganti kabel/firmware, tunggu 10-15 detik hingga ESP terhubung lalu klik Cek Status lagi.");
     }
 }
 
@@ -582,11 +605,17 @@ async function pingEspDevice(silent = false) {
 
             // LCD status
             if (lcdLine1 && lcdLine2) {
+                const espAppMode = (json.esp_data && json.esp_data.app_mode) ? json.esp_data.app_mode : 'absen';
                 lcdLine1.innerHTML = `<span>Connected!</span><span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">OK</span>`;
                 lcdLine2.innerHTML = `<span>Web Terhubung</span><span class="text-[10px] text-slate-400"><i class="fa-solid fa-wifi"></i></span>`;
                 setTimeout(() => {
-                    lcdLine1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-slate-400 font-bold">READY</span>`;
-                    lcdLine2.innerHTML = `<span>Tempelkan Kartu</span><span class="text-[10px] text-slate-400"><i class="fa-solid fa-id-card"></i></span>`;
+                    if (espAppMode === 'regis') {
+                        lcdLine1.innerHTML = `<span>MODE REGISTRASI</span><span class="text-[10px] text-amber-600 dark:text-amber-400 font-bold">REGIS</span>`;
+                        lcdLine2.innerHTML = `<span>Tempel Krtu Baru</span><span class="text-[10px] text-amber-500"><i class="fa-solid fa-id-card"></i></span>`;
+                    } else {
+                        lcdLine1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">READY</span>`;
+                        lcdLine2.innerHTML = `<span>Tempelkan Kartu</span><span class="text-[10px] text-emerald-500"><i class="fa-solid fa-wifi"></i></span>`;
+                    }
                 }, 2000);
             }
 
@@ -792,20 +821,39 @@ async function refreshDeviceState() {
             }
 
             const secsAgo = (dev.seconds_ago !== undefined && dev.seconds_ago !== null) ? parseInt(dev.seconds_ago, 10) : 9999;
+            const statusBadge = document.getElementById('clientStatusBadge');
+            const statusDot = document.getElementById('clientStatusDot');
+            const statusText = document.getElementById('clientStatusText');
+            const latencyBadge = document.getElementById('clientLatencyBadge');
+            const badgeTop = document.getElementById('badgeDeviceStatus');
+            const dotTop = document.getElementById('dotDeviceStatus');
+            const textTop = document.getElementById('textDeviceStatus');
+
             if (dev.iot_status === 'online' && secsAgo <= 90) {
-                const statusBadge = document.getElementById('clientStatusBadge');
-                const statusDot = document.getElementById('clientStatusDot');
-                const statusText = document.getElementById('clientStatusText');
-                const latencyBadge = document.getElementById('clientLatencyBadge');
                 if (statusText && statusText.textContent !== 'CONNECTED' && statusText.textContent !== 'CONNECTED (CLOUD)') {
                     if (statusBadge) statusBadge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20 shadow-xs max-w-full";
                     if (statusDot) statusDot.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0";
                     statusText.textContent = "CONNECTED (CLOUD)";
-                    if (latencyBadge) {
-                        latencyBadge.textContent = `Heartbeat ${Math.max(0, secsAgo)}d lalu`;
-                        latencyBadge.className = "text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 break-words";
+                    logToConsole(`ESP terhubung via Heartbeat Cloud (IP: ${cleanIp}, ${Math.max(0, secsAgo)}d lalu).`, 'success');
+                }
+                if (latencyBadge) {
+                    latencyBadge.textContent = `Heartbeat ${Math.max(0, secsAgo)}d lalu`;
+                    latencyBadge.className = "text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 break-words";
+                }
+                if (badgeTop) badgeTop.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20';
+                if (dotTop) dotTop.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+                if (textTop) textTop.textContent = 'ONLINE';
+
+                const lcd1 = document.getElementById('lcdPreviewLine1');
+                const lcd2 = document.getElementById('lcdPreviewLine2');
+                if (lcd1 && lcd2 && !lcd1.textContent.includes('Connected!') && !lcd1.textContent.includes('Scan:')) {
+                    if (dev.app_mode === 'regis') {
+                        lcd1.innerHTML = `<span>MODE REGISTRASI</span><span class="text-[10px] text-amber-600 dark:text-amber-400 font-bold">REGIS</span>`;
+                        lcd2.innerHTML = `<span>Tempel Krtu Baru</span><span class="text-[10px] text-amber-500"><i class="fa-solid fa-id-card text-[10px]"></i></span>`;
+                    } else {
+                        lcd1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">READY</span>`;
+                        lcd2.innerHTML = `<span>Tempelkan Kartu</span><span class="text-[10px] text-emerald-500"><i class="fa-solid fa-wifi text-[10px]"></i></span>`;
                     }
-                    logToConsole(`ESP terhubung via Heartbeat Cloud (IP: ${cleanIp}, ${Math.max(0, secsAgo)}s lalu).`, 'success');
                 }
             }
 
@@ -856,9 +904,21 @@ function testCardScanAnimation() {
         logToConsole('Simulasi presensi sukses: Ahmad Fauzi (Hadir Tepat Waktu - 06:45 WIB)', 'success');
 
         setTimeout(() => {
-            const ip = document.getElementById('inputEspIp').value.trim() || '192.168.1.15';
-            lcd1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-slate-400 font-bold">READY</span>`;
-            lcd2.innerHTML = `<span>IP: ${ip}</span><span class="text-[10px] text-slate-400"><i class="fa-solid fa-wifi"></i></span>`;
+            const dev = allDevices.find(d => d.id == currentDeviceId);
+            const secsAgo = (dev && dev.seconds_ago !== undefined && dev.seconds_ago !== null) ? parseInt(dev.seconds_ago, 10) : 9999;
+            if (dev && dev.iot_status === 'online' && secsAgo <= 90) {
+                if (dev.app_mode === 'regis') {
+                    lcd1.innerHTML = `<span>MODE REGISTRASI</span><span class="text-[10px] text-amber-600 dark:text-amber-400 font-bold">REGIS</span>`;
+                    lcd2.innerHTML = `<span>Tempel Krtu Baru</span><span class="text-[10px] text-amber-500"><i class="fa-solid fa-id-card"></i></span>`;
+                } else {
+                    lcd1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">READY</span>`;
+                    lcd2.innerHTML = `<span>Tempelkan Kartu</span><span class="text-[10px] text-emerald-500"><i class="fa-solid fa-wifi"></i></span>`;
+                }
+            } else {
+                const ip = document.getElementById('inputEspIp').value.trim() || '192.168.1.15';
+                lcd1.innerHTML = `<span>IP ESP (Client):</span><span class="text-[10px] text-slate-400 font-bold">STANDBY</span>`;
+                lcd2.innerHTML = `<span>IP: ${ip}</span><span class="text-[10px] text-slate-400"><i class="fa-solid fa-wifi"></i></span>`;
+            }
         }, 2500);
     }, 1200);
 }

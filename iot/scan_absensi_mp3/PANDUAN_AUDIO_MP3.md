@@ -49,11 +49,9 @@ MicroSD (Root)
 ```
 
 > **Tips Kompatibilitas DFPlayer Mini:**  
-> Beberapa varian chip kloningan DFPlayer Mini (seperti JL / GD32 / MH2024) lebih menyukai folder bernama angka (`01`) atau folder `MP3`.  
-> Untuk menjamin kompatibilitas 100% pada semua varian modul, buat salinan folder tersebut sehingga di dalam MicroSD terdapat:
-> 1. Folder `mp3absensi/` berisi `0001.mp3`, `0002.mp3`, `0003.mp3`
-> 2. Folder `01/` berisi `001.mp3`, `002.mp3`, `003.mp3` (atau `0001.mp3` s/d `0003.mp3`)
-> 3. Folder `MP3/` berisi `0001.mp3`, `0002.mp3`, `0003.mp3`
+> * Firmware bawaan kini memakai **`AUDIO_PLAY_MODE 3`** (`play(track)`), jadi **cukup buat 1 folder** saja (misal `mp3absensi/`) berisi tepat 3 file: `0001.mp3`, `0002.mp3`, `0003.mp3` (jangan menduplikasi folder lain agar urutan file ke-1, ke-2, ke-3 di MicroSD tidak bergeser).
+> * Jika MicroSD memakai folder **`MP3/`** (`0001.mp3..0003.mp3`), kirim perintah **`AUDIO_MODE 2`** lewat Serial Monitor.
+> * Jika MicroSD memakai folder **`01/`** (`001.mp3..003.mp3`), kirim perintah **`AUDIO_MODE 1`** lewat Serial Monitor.
 
 ---
 
@@ -70,9 +68,10 @@ MicroSD (Root)
 | **SPK_2** | Pin Negatif Speaker | Ke Speaker 3 Watt (4Ω - 8Ω) |
 
 > **Penting tentang Lampu LED DFPlayer Mini & Cek Hardware:**
-> 1. Modul DFPlayer Mini **TIDAK memiliki LED indikator Power** — lampu LED biru/merah pada modul **hanya menyala ketika file MP3 sedang diputar** (`BUSY` LED), bukan saat standby.
-> 2. **Tes Cepat DFPlayer Tanpa ESP:** Hubungkan `VCC` (5V), `GND`, Speaker, dan MicroSD FAT32, lalu **sentuhkan pin `IO_1` ke `GND` sesaat ($\pm 0.2$ detik)** dengan kabel jumper. Jika LED menyala dan berbunyi $\rightarrow$ modul DFPlayer, speaker, dan MicroSD sehat. Jika tetap gelap dan bisu $\rightarrow$ cek tegangan 5V pada pin `VCC`/`GND` atau format MicroSD (**FAT32**).
-> 3. **Folder MicroSD:** Chip DFPlayer hanya membaca folder bernama angka **`01/`** (`001.mp3`, `002.mp3`, `003.mp3`) untuk `AUDIO_MODE 1`, **`MP3/`** untuk `AUDIO_MODE 2`, atau urutan global (termasuk folder `mp3absensi/`) dengan `AUDIO_MODE 3` / `TEST_PLAY_RAW_1`.
+> 1. Modul DFPlayer Mini **TIDAK memiliki LED indikator Power** — lampu LED biru/merah pada modul **hanya menyala ketika file MP3 sedang diputar** (`BUSY` LED), bukan saat standby. Jadi kondisi mati lampu saat standby adalah **normal** (bukan tanda modul rusak).
+> 2. **Catu Daya NodeMCU V3 CH340:** Pastikan pin **`VCC` DFPlayer disambungkan ke pin `VU` (5V USB)** pada NodeMCU V3 (atau adaptor `5V` eksternal dengan **GND tersambung bersama**). Jangan colok ke **`3V3`** atau **`Vin`/`RSV`** karena tegangan kurang/kosong saat speaker berbunyi.
+> 3. **Tes Cepat DFPlayer Tanpa ESP:** Hubungkan `VCC` (`5V`/`VU`), `GND`, Speaker (`SPK_1` & `SPK_2`), dan MicroSD **FAT32**, lalu **sentuhkan pin `IO_1` pada DFPlayer ke `GND` sesaat ($\pm 0.2$ detik)** dengan kabel jumper. Jika LED DFPlayer menyala & speaker berbunyi $\rightarrow$ modul DFPlayer, speaker, dan MicroSD sehat. Jika tetap gelap dan bisu $\rightarrow$ cek kabel `5V`/`GND`, format MicroSD (**FAT32**), atau pastikan file MP3 tidak rusak/kosong.
+> 4. **Mode Folder MicroSD:** Firmware default memakai **`AUDIO_PLAY_MODE 3`** (`myDFPlayer.play(track)`), sehingga cukup ada **1 folder `mp3absensi/`** berisi `0001.mp3`, `0002.mp3`, `0003.mp3` (disalin urut 1 $\rightarrow$ 2 $\rightarrow$ 3 pada MicroSD FAT32 yang baru diformat). Jika ingin memakai folder **`MP3/`** (seperti `playMp3Folder`) atau **`01/`**, ketik `AUDIO_MODE 2` atau `AUDIO_MODE 1` di Serial Monitor (`115200`).
 
 ---
 

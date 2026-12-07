@@ -263,7 +263,8 @@ document.addEventListener('DOMContentLoaded', function() {
     // Inisialisasi Pagination Tabel Kartu
     initRfidPagination();
 
-    // Polling status IoT background setiap 7 detik
+    // Sinkronkan status IoT segera saat halaman dibuka & berkala tiap 7 detik
+    fetchIotStatus();
     setInterval(fetchIotStatus, 7000);
 });
 
@@ -481,8 +482,8 @@ async function fetchIotStatus() {
                 ipDisplay.textContent = d.ip_address;
             }
 
-            // Sinkronkan mode jika berubah
-            if (d.app_mode && d.app_mode !== currentIotMode && !document.getElementById('regModal').classList.contains('hidden')) {
+            // Sinkronkan mode bila berubah di server/ESP (baik modal tertutup maupun terbuka)
+            if (d.app_mode && d.app_mode !== currentIotMode) {
                 currentIotMode = d.app_mode;
                 updateModeUI(d.app_mode);
             }
