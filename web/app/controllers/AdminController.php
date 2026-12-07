@@ -234,12 +234,22 @@ class AdminController extends Controller {
                     ]
                 ]);
             } else {
-                $lastSeenLabel = ($device && !empty($device->last_seen)) ? $device->last_seen : 'Belum pernah terhubung ke cloud';
+                $lastSeenLabel = ($device && !empty($device->last_seen)) ? ($device->last_seen . ' WIB') : 'Belum pernah terhubung ke cloud';
+                $agoLabel = '';
+                if ($secsAgo !== null) {
+                    if ($secsAgo < 60) {
+                        $agoLabel = " ({$secsAgo} detik lalu)";
+                    } elseif ($secsAgo < 3600) {
+                        $agoLabel = " (" . floor($secsAgo / 60) . " menit lalu)";
+                    } else {
+                        $agoLabel = " (" . floor($secsAgo / 3600) . " jam lalu)";
+                    }
+                }
                 echo json_encode([
                     'success'  => false,
                     'status'   => 'disconnected',
                     'via'      => 'cloud_heartbeat',
-                    'message'  => "Website aktif di Cloud ({$expectedHost}), tidak bisa ping langsung ke IP lokal {$cleanIp}. Belum ada Heartbeat HTTPS masuk dalam 90 detik terakhir (Terakhir: {$lastSeenLabel}). Pastikan ESP sudah memakai firmware HTTPS terbaru & Host diset ke {$expectedHost}.",
+                    'message'  => "Website aktif di Cloud ({$expectedHost}), tidak bisa ping langsung ke IP lokal {$cleanIp}. Belum ada Heartbeat HTTPS baru dalam 90 detik terakhir (Terakhir: {$lastSeenLabel}{$agoLabel}). Pastikan ESP menyala, terhubung WiFi, dan tidak gagal boot (misal pin D8/power DFPlayer).",
                     'latency'  => $latency,
                     'ip'       => $cleanIp
                 ]);
