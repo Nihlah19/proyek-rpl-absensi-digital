@@ -175,6 +175,7 @@ class ApiController extends Controller {
 
         // Cek jika admin mengubah konfigurasi jaringan dari dashboard admin (OTA remote config)
         if ($freshDevice && (!empty($freshDevice->pending_host) || !empty($freshDevice->pending_ssid) || !empty($freshDevice->pending_pass))) {
+            unset($responseData['switch_net_mode']);
             $targetSsid = !empty($freshDevice->pending_ssid) ? $freshDevice->pending_ssid : ($freshDevice->wifi_ssid ?? '');
             $responseData['config_update'] = [
                 'wifi_ssid' => $targetSsid,

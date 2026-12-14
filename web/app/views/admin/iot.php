@@ -163,10 +163,18 @@
                     </div>
                 </div>
 
-                <!-- Tombol Tindakan -->
-                <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                <!-- Tombol Tindakan & Pilih Mode Scan/Regis -->
+                <div class="grid grid-cols-2 gap-2 pt-1">
+                    <button type="button" id="btnIotModeAbsen" onclick="requestAppMode('absen')" class="px-3 py-2 <?= $activeAppMode !== 'regis' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600' ?> border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs">
+                        <i class="fa-solid fa-clipboard-check text-[11px]"></i> Mode Scan Absen
+                    </button>
+                    <button type="button" id="btnIotModeRegis" onclick="requestAppMode('regis')" class="px-3 py-2 <?= $activeAppMode === 'regis' ? 'bg-amber-500 text-white border-amber-500' : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600' ?> border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs">
+                        <i class="fa-solid fa-id-card text-[11px]"></i> Mode Regis Kartu
+                    </button>
+                </div>
+                <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                     <button type="button" onclick="testCardScanAnimation()" class="flex-1 px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs">
-                        <i class="fa-solid fa-id-card text-emerald-600 dark:text-emerald-400 text-[11px]"></i> Tes Simulasi LCD
+                        <i class="fa-solid fa-display text-emerald-600 dark:text-emerald-400 text-[11px]"></i> Tes Simulasi LCD
                     </button>
                     <button type="button" onclick="requestSwitchMode('ap')" class="px-3 py-2 bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/10 dark:hover:bg-amber-500/20 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs shrink-0">
                         <i class="fa-solid fa-tower-broadcast text-amber-600 dark:text-amber-400 text-[10px]"></i> Beralih ke AP
@@ -753,6 +761,43 @@ async function syncHostToEsp() {
     }
 }
 
+// ── Ganti Mode Operasional ESP (Scan Absen vs Regis Kartu) ───────────────────
+function updateIotAppModeUI(mode) {
+    const btnAbsen = document.getElementById('btnIotModeAbsen');
+    const btnRegis = document.getElementById('btnIotModeRegis');
+    if (btnAbsen) {
+        btnAbsen.className = (mode !== 'regis')
+            ? 'px-3 py-2 bg-emerald-600 text-white border-emerald-600 border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs'
+            : 'px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs';
+    }
+    if (btnRegis) {
+        btnRegis.className = (mode === 'regis')
+            ? 'px-3 py-2 bg-amber-500 text-white border-amber-500 border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs'
+            : 'px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 border font-semibold rounded-lg text-xs transition cursor-pointer inline-flex items-center justify-center gap-1.5 shadow-xs';
+    }
+}
+
+async function requestAppMode(targetMode) {
+    logToConsole(`Mengirim perintah ganti ke Mode ${targetMode === 'regis' ? 'Registrasi Kartu' : 'Scan Absensi'}...`);
+    try {
+        const res = await fetch(`${BASE_URL}/rfid/set_device_mode`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: targetMode, device_id: currentDeviceId })
+        });
+        const json = await res.json();
+        if (json.success) {
+            updateIotAppModeUI(targetMode);
+            logToConsole(json.message || `Mode berhasil diubah ke ${targetMode}`, 'success');
+            await refreshDeviceState();
+        } else {
+            logToConsole(json.message || 'Gagal mengubah mode alat', 'error');
+        }
+    } catch (e) {
+        logToConsole(`Error mengubah mode alat: ${e.message}`, 'error');
+    }
+}
+
 // ── Switch Mode Remote ke ESP ────────────────────────────────────────────────
 async function requestSwitchMode(targetMode, needConfirm = true) {
     const ip = document.getElementById('inputEspIp') ? document.getElementById('inputEspIp').value.trim() : '';
@@ -849,12 +894,13 @@ async function refreshDeviceState() {
                 if (lcd1 && lcd2 && !lcd1.textContent.includes('Connected!') && !lcd1.textContent.includes('Scan:')) {
                     if (dev.app_mode === 'regis') {
                         lcd1.innerHTML = `<span>MODE REGISTRASI</span><span class="text-[10px] text-amber-600 dark:text-amber-400 font-bold">REGIS</span>`;
-                        lcd2.innerHTML = `<span>Tempel Krtu Baru</span><span class="text-[10px] text-amber-500"><i class="fa-solid fa-id-card text-[10px]"></i></span>`;
+                        lcd2.innerHTML = `<span>Scan Kartu Baru</span><span class="text-[10px] text-amber-500"><i class="fa-solid fa-id-card text-[10px]"></i></span>`;
                     } else {
                         lcd1.innerHTML = `<span>Sistem Absensi</span><span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">READY</span>`;
-                        lcd2.innerHTML = `<span>Tempelkan Kartu</span><span class="text-[10px] text-emerald-500"><i class="fa-solid fa-wifi text-[10px]"></i></span>`;
+                        lcd2.innerHTML = `<span>IP: ${cleanIp || '-'}</span><span class="text-[10px] text-emerald-500"><i class="fa-solid fa-wifi text-[10px]"></i></span>`;
                     }
                 }
+                updateIotAppModeUI(dev.app_mode || 'absen');
             }
 
             if (currentActiveMode === 'ap') {

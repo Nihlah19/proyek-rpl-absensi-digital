@@ -508,6 +508,9 @@ class DashboardController extends Controller {
         }
 
         $result = $deviceModel->updateDeviceDetails($id, $dataUpdate);
+        if ($result && (!empty($remote_ssid) || !empty($remote_pass) || !empty($remote_host))) {
+            AppSetting::set('iot_cmd_mode_' . $id, '');
+        }
 
         // Coba Direct Realtime Push ke ESP jika sedang online di IP lokal yang bisa dijangkau server
         $directAcc = false;

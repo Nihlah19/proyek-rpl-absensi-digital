@@ -470,6 +470,7 @@ class AdminController extends Controller {
         }
 
         $iotModel->updateDeviceDetails($id, $dataUpdate);
+        AppSetting::set('iot_cmd_mode_' . $id, '');
 
         $directSuccess = false;
         if (!empty($cleanIp) && filter_var($cleanIp, FILTER_VALIDATE_IP) && !($this->isCloudHosting() && $this->isPrivateLanIp($cleanIp))) {

@@ -1,29 +1,24 @@
 #include <Arduino.h>
-#include <SPI.h>
-#include <MFRC522.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
-#include <EEPROM.h>
 #include <ESP8266WebServer.h>
 #include <DNSServer.h>
+extern "C" {
+#include "user_interface.h"
+}
 
-// ================= KONFIGURASI HARDWARE =================
-#define RST_PIN  D3
-#define SS_PIN   D4
+// ================= PIN HARDWARE (TIDAK DIUBAH) =================
+#define RST_PIN     D3
+#define SS_PIN      D4
 #define I2C_SDA_PIN D2
 #define I2C_SCL_PIN D1
-
-// ================= DISPLAY (DUAL ADDRESS 0x27 / 0x3F AUTO-DETECT) =================
-LiquidCrystal_I2C lcd27(0x27, 16, 2);
-LiquidCrystal_I2C lcd3F(0x3F, 16, 2);
-LiquidCrystal_I2C* activeLcd = &lcd27;
-#define lcd (*activeLcd)
-
-MFRC522 mfrc522(SS_PIN, RST_PIN);
 
 // ================= KONFIGURASI DEFAULT =================
 const char* DEFAULT_SSID = "Absensi";
@@ -32,49 +27,94 @@ const char* DEFAULT_HOST = "https://www.absensmknu.web.id";
 const char* API_KEY      = "password";
 const char* DEVICE_CODE  = "ESP32_RFID_001";
 
-// ================= STRUKTUR EEPROM =================
+const char* AP_SSID = "ESP-ABSENSI-RFID";
+const char* AP_PASS = "12345678";
+
+// ================= HARDWARE OBJECTS =================
+LiquidCrystal_I2C lcd27(0x27, 16, 2);
+LiquidCrystal_I2C lcd3F(0x3F, 16, 2);
+LiquidCrystal_I2C* activeLcd = &lcd27;
+#define lcd (*activeLcd)
+
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+DNSServer dnsServer;
+ESP8266WebServer server(80);
+
+// ================= EEPROM CONFIG =================
 struct DeviceConfig {
-  char magic[5];       // Penanda "ABS2"
-  char wifi_ssid[33];  // Nama WiFi
-  char wifi_pass[65];  // Password WiFi
-  char api_host[65];   // IP / Host Server (contoh: http://10.21.92.173)
+  char magic[5];       // "ABS2"
+  char wifi_ssid[33];  // Maks 32 char + '\0'
+  char wifi_pass[65];  // Maks 64 char + '\0'
+  char api_host[65];   // URL/IP host backend
 };
 
 DeviceConfig config;
 
-// ================= WEB SERVER & CAPTIVE PORTAL =================
-const byte DNS_PORT = 53;
-DNSServer dnsServer;
-ESP8266WebServer server(80);
-bool isConfigMode = false;
-bool isApKeepWifi = false;
-bool webPingConnected = false;
-unsigned long apStartTime = 0;
-unsigned long portalBusyUntil = 0;
-String cachedWifiOptions = "";
-const unsigned long AP_TIMEOUT_MS = 300000; // 5 menit (300 detik)
-const char* AP_SSID = "ESP-ABSENSI-RFID";
-const char* AP_PASS = "12345678";
+// ================= STATE APLIKASI =================
+bool isApMode = false;
+bool webServerStarted = false;
+String lastFailReason = "";
+String wifiDropdownHtml = "";
 
-// ================= NETWORK INTERVAL =================
-unsigned long lastHeartbeat = 0;
-const unsigned long heartbeatInterval = 8000; // 8 detik agar BearSSL & Cloud responsif without overlap
+unsigned long lastHeartbeatMs = 0;
+unsigned long lastReconnectMs = 0;
+
+const unsigned long HEARTBEAT_INTERVAL_MS = 8000;
+const unsigned long RECONNECT_INTERVAL_MS = 20000;
 
 // ================= FORWARD DECLARATIONS =================
-void startConfigPortal(bool keepWifi = false);
-void stopConfigPortalKeepWifi();
-void startLocalWebServer();
-void showStandby();
-void displayError(String line1, String line2);
-void displayMessage(String line1, String line2);
-void handlePing();
-void handleSwitchMode();
-void handleSerialCommands();
-void beginStaConnection();
+void initHardware();
+void loadConfig();
+void saveConfig();
 void clearSdkWifiFlash();
-void refreshWifiScanCache();
+
+bool connectWiFi(unsigned long timeoutMs = 25000);
+void startApPortal();
+void startLocalWebServer();
+void scanNearbyWifi();
+
+void sendHeartbeat();
+void registerCard(String uidString);
+void handleSerialCommands();
+
+void showStandby();
+void displayMessage(String line1, String line2);
+void displayError(String line1, String line2);
+String fitLcd16(String str);
 
 // ================= UTILITAS STRING & URL =================
+String fitLcd16(String str) {
+  str.trim();
+  if (str.length() > 16) return str.substring(0, 16);
+  return str;
+}
+
+String formatIpLine(const String& ipStr) {
+  if (ipStr.length() <= 12) return "IP: " + ipStr;
+  if (ipStr.length() <= 13) return "IP:" + ipStr;
+  return fitLcd16(ipStr);
+}
+
+String htmlEscape(String s) {
+  s.replace("&", "&amp;");
+  s.replace("'", "&#39;");
+  s.replace("\"", "&quot;");
+  s.replace("<", "&lt;");
+  s.replace(">", "&gt;");
+  return s;
+}
+
+String extractJsonValue(String json, String key) {
+  int startIdx = json.indexOf(key);
+  if (startIdx < 0) return "";
+  int valStart = startIdx + key.length();
+  int endQuote = json.indexOf("\"", valStart);
+  if (endQuote <= valStart) return "";
+  String val = json.substring(valStart, endQuote);
+  val.replace("\\/", "/");
+  return val;
+}
+
 bool isIpOrLocalHost(String url) {
   url.trim();
   url.toLowerCase();
@@ -97,16 +137,11 @@ bool isIpOrLocalHost(String url) {
 String sanitizeHost(String h) {
   h.trim();
   h.replace("\\/", "/");
-  while (h.endsWith("/")) {
-    h = h.substring(0, h.length() - 1);
-  }
+  while (h.endsWith("/")) h = h.substring(0, h.length() - 1);
   if (h.length() == 0) return String(DEFAULT_HOST);
+
   if (!h.startsWith("http://") && !h.startsWith("https://")) {
-    if (isIpOrLocalHost(h)) {
-      h = "http://" + h;
-    } else {
-      h = "https://" + h;
-    }
+    h = (isIpOrLocalHost(h) ? "http://" : "https://") + h;
   } else if (h.startsWith("http://") && !isIpOrLocalHost(h)) {
     h = "https://" + h.substring(7);
   }
@@ -124,24 +159,134 @@ String buildApiUrl(const char* apiPath) {
   return host + String(apiPath);
 }
 
-String getApiEndpoint() {
-  return buildApiUrl("/api/iot/check");
+// ================= LCD & HARDWARE =================
+void displayMessage(String line1, String line2) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(fitLcd16(line1));
+  lcd.setCursor(0, 1);
+  lcd.print(fitLcd16(line2));
 }
 
-String getHeartbeatEndpoint() {
-  return buildApiUrl("/api/iot/heartbeat");
+void displayError(String line1, String line2) {
+  displayMessage(line1, line2);
 }
 
-int executePostWithClient(WiFiClient& client, const String& targetUrl, const String& payload, int timeoutMs, String& responseOut, String& redirectLocOut) {
-  redirectLocOut = "";
+void showStandby() {
+  if (isApMode) {
+    displayMessage("AP: ESP-ABSENSI", "PW: 12345678");
+    return;
+  }
+  String ipStr = WiFi.localIP().toString();
+  displayMessage("Mode Registrasi", formatIpLine(ipStr));
+}
+
+void initHardware() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setClock(100000);
+  delay(100);
+
+  byte addr = 0;
+  Wire.beginTransmission(0x27);
+  if (Wire.endTransmission() == 0) {
+    addr = 0x27;
+    activeLcd = &lcd27;
+  } else {
+    Wire.beginTransmission(0x3F);
+    if (Wire.endTransmission() == 0) {
+      addr = 0x3F;
+      activeLcd = &lcd3F;
+    }
+  }
+
+  if (addr != 0) {
+    Serial.printf("[LCD] I2C terdeteksi di 0x%02X\n", addr);
+  } else {
+    Serial.println("[LCD] Tidak terdeteksi di 0x27/0x3F, fallback ke 0x27");
+    activeLcd = &lcd27;
+  }
+
+  activeLcd->init();
+  activeLcd->backlight();
+  displayMessage("Mode Registrasi", "Memulai...");
+
+  SPI.begin();
+  mfrc522.PCD_Init();
+}
+
+String readCardUID() {
+  if (!mfrc522.PICC_IsNewCardPresent() || !mfrc522.PICC_ReadCardSerial()) {
+    return "";
+  }
+  String uidString = "";
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+    if (mfrc522.uid.uidByte[i] < 0x10) uidString += "0";
+    uidString += String(mfrc522.uid.uidByte[i], HEX);
+  }
+  uidString.toUpperCase();
+
+  mfrc522.PICC_HaltA();
+  mfrc522.PCD_StopCrypto1();
+  return uidString;
+}
+
+// ================= EEPROM =================
+void saveConfig() {
+  EEPROM.begin(512);
+  EEPROM.put(0, config);
+  EEPROM.commit();
+}
+
+void loadConfig() {
+  EEPROM.begin(512);
+  EEPROM.get(0, config);
+
+  if (String(config.magic) != "ABS2") {
+    Serial.println("[EEPROM] Menulis konfigurasi default...");
+    strncpy(config.magic, "ABS2", sizeof(config.magic));
+    strncpy(config.wifi_ssid, DEFAULT_SSID, sizeof(config.wifi_ssid));
+    strncpy(config.wifi_pass, DEFAULT_PASS, sizeof(config.wifi_pass));
+    strncpy(config.api_host, DEFAULT_HOST, sizeof(config.api_host));
+    config.magic[sizeof(config.magic) - 1] = '\0';
+    config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
+    config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
+    config.api_host[sizeof(config.api_host) - 1] = '\0';
+    saveConfig();
+  } else {
+    config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
+    config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
+    config.api_host[sizeof(config.api_host) - 1] = '\0';
+    String cleanHost = sanitizeHost(String(config.api_host));
+    if (cleanHost != String(config.api_host)) {
+      strncpy(config.api_host, cleanHost.c_str(), sizeof(config.api_host));
+      config.api_host[sizeof(config.api_host) - 1] = '\0';
+      saveConfig();
+    }
+  }
+
+  Serial.println("[CONFIG] SSID : " + String(config.wifi_ssid));
+  Serial.println("[CONFIG] HOST : " + String(config.api_host));
+}
+
+void clearSdkWifiFlash() {
+  WiFi.persistent(true);
+  WiFi.disconnect(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoConnect(false);
+  delay(100);
+  WiFi.persistent(false);
+}
+
+// ================= HTTP CLIENT (HTTP & HTTPS BEARSSL) =================
+int executePostWithClient(WiFiClient& client, const String& url, const String& payload, int timeoutMs, String& responseOut, String& redirectOut) {
+  redirectOut = "";
   const char* headerKeys[] = {"Location"};
   HTTPClient http;
   http.setTimeout(timeoutMs);
   http.setReuse(false);
   http.collectHeaders(headerKeys, 1);
 
-  if (!http.begin(client, targetUrl)) {
-    Serial.println("[NET] Gagal inisialisasi URL: " + targetUrl);
+  if (!http.begin(client, url)) {
     return -1;
   }
   http.addHeader("Content-Type", "application/json");
@@ -149,11 +294,11 @@ int executePostWithClient(WiFiClient& client, const String& targetUrl, const Str
 
   int code = http.POST(payload);
   if (code == 301 || code == 302 || code == 307 || code == 308) {
-    redirectLocOut = http.header("Location");
+    redirectOut = http.header("Location");
   } else if (code > 0) {
     responseOut = http.getString();
   } else {
-    Serial.println("[NET ERR] HTTP " + String(code) + " (" + http.errorToString(code) + ") -> " + targetUrl);
+    Serial.println("[HTTP ERR] " + String(code) + " (" + http.errorToString(code) + ") -> " + url);
   }
   http.end();
   return code;
@@ -167,16 +312,10 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
 
     if (targetUrl.startsWith("https://")) {
       WiFiClientSecure client;
-      client.setClientRSACert(nullptr, nullptr); // Workaround bug Core ESP8266 2.7.2/2.7.3 agar _chain/_sk tidak berisi sampah stack
+      client.setClientRSACert(nullptr, nullptr);
       client.setInsecure();
       client.setTimeout(timeoutMs);
       code = executePostWithClient(client, targetUrl, payload, timeoutMs, responseOut, redirectLoc);
-      if (code < 0) {
-        char sslErr[96] = {0};
-        int sslCode = client.getLastSSLError(sslErr, sizeof(sslErr));
-        Serial.printf("[SSL DIAG] err=%d (%s) | FreeHeap=%u B | RSSI=%d dBm\n",
-                      sslCode, sslErr[0] ? sslErr : "-", ESP.getFreeHeap(), WiFi.RSSI());
-      }
     } else {
       WiFiClient client;
       client.setTimeout(timeoutMs);
@@ -191,268 +330,250 @@ int sendHttpPostJson(String targetUrl, const String& payload, int timeoutMs, Str
         String baseOrigin = (pathStart > 0) ? targetUrl.substring(0, pathStart) : targetUrl;
         redirectLoc = baseOrigin + redirectLoc;
       }
-      Serial.println("[NET REDIRECT " + String(code) + "] -> " + redirectLoc);
       targetUrl = redirectLoc;
       continue;
     }
-
     return code;
   }
   return -1;
 }
 
-// ================= MANAJEMEN EEPROM =================
-void saveConfig() {
-  EEPROM.begin(512);
-  EEPROM.put(0, config);
-  EEPROM.commit();
+// ================= WEB PORTAL (SEDERHANA & STABIL) =================
+void enableChannels1To13() {
+  wifi_country_t country = {{'I', 'D', '\0'}, 1, 13, WIFI_COUNTRY_POLICY_MANUAL};
+  wifi_set_country(&country);
 }
 
-void loadConfig() {
-  EEPROM.begin(512);
-  EEPROM.get(0, config);
-  
-  if (String(config.magic) != "ABS2") {
-    Serial.println("Memperbarui EEPROM dengan konfigurasi default terbaru...");
-    strncpy(config.magic, "ABS2", sizeof(config.magic));
-    strncpy(config.wifi_ssid, DEFAULT_SSID, sizeof(config.wifi_ssid));
-    strncpy(config.wifi_pass, DEFAULT_PASS, sizeof(config.wifi_pass));
-    strncpy(config.api_host, DEFAULT_HOST, sizeof(config.api_host));
-    config.magic[sizeof(config.magic) - 1] = '\0';
-    config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
-    config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
-    config.api_host[sizeof(config.api_host) - 1] = '\0';
-    saveConfig();
-  } else {
-    String cleanLoadedHost = sanitizeHost(String(config.api_host));
-    if (cleanLoadedHost != String(config.api_host)) {
-      strncpy(config.api_host, cleanLoadedHost.c_str(), sizeof(config.api_host));
-      config.api_host[sizeof(config.api_host) - 1] = '\0';
-      saveConfig();
-    }
-    Serial.println("Konfigurasi dimuat dari EEPROM:");
-    Serial.println("SSID : " + String(config.wifi_ssid));
-    Serial.println("HOST : " + String(config.api_host));
-  }
-}
-
-// ================= WEB CONFIG HANDLER =================
-const char PORTAL_HEAD_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="id">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Pengaturan Alat Registrasi Kartu</title>
-<style>
-  * { box-sizing: border-box; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; color: #1e293b; margin: 0; padding: 20px; }
-  .card { max-width: 420px; margin: 0 auto; background: #ffffff; border-radius: 16px; padding: 24px; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.07); border: 1px solid #e2e8f0; }
-  .header { text-align: center; margin-bottom: 20px; }
-  .header h2 { margin: 0; font-size: 20px; color: #0f7a4a; font-weight: 800; }
-  .header p { margin: 4px 0 0; font-size: 13px; color: #64748b; }
-  .badge { display: inline-block; padding: 4px 10px; border-radius: 9999px; font-size: 11px; font-weight: 700; background: #e0f2fe; color: #0284c7; margin-top: 8px; }
-  .form-group { margin-bottom: 14px; text-align: left; }
-  label { display: block; font-size: 12px; font-weight: 700; color: #475569; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px; }
-  input, select { width: 100%; padding: 11px 12px; border: 1.5px solid #cbd5e1; border-radius: 10px; font-size: 14px; background: #fff; color: #0f172a; transition: border-color .2s; }
-  input:focus, select:focus { outline: none; border-color: #0f7a4a; }
-  .hint { font-size: 11px; color: #94a3b8; margin-top: 4px; }
-  .btn { width: 100%; padding: 13px; background: #0f7a4a; color: #fff; font-size: 15px; font-weight: 700; border: none; border-radius: 10px; cursor: pointer; margin-top: 10px; }
-  .btn:hover { background: #0b5c38; }
-  .info-box { background: #f1f5f9; border-radius: 10px; padding: 10px; font-size: 12px; margin-bottom: 16px; color: #334155; }
-</style>
-</head>
-<body>
-<div class="card">
-  <div class="header">
-    <h2>PENGATURAN ALAT RFID</h2>
-    <p>Mode Registrasi Kartu</p>
-    <span class="badge">STATUS: )rawliteral";
-
-String htmlEscapeAttr(String s) {
-  s.replace("&", "&amp;");
-  s.replace("'", "&#39;");
-  s.replace("\"", "&quot;");
-  s.replace("<", "&lt;");
-  s.replace(">", "&gt;");
-  return s;
-}
-
-void refreshWifiScanCache() {
-  if (WiFi.getMode() == WIFI_AP) {
+void scanNearbyWifi() {
+  WiFiMode_t prevMode = WiFi.getMode();
+  if (prevMode == WIFI_AP) {
     WiFi.mode(WIFI_AP_STA);
     delay(100);
+  } else if (prevMode == WIFI_OFF) {
+    WiFi.mode(WIFI_STA);
+    delay(100);
   }
+  enableChannels1To13();
+
   int n = WiFi.scanNetworks();
-  cachedWifiOptions = "";
-  if (n <= 0) {
-    WiFi.scanDelete();
-    return;
-  }
+  wifiDropdownHtml = "";
+  if (n > 0) {
+    for (int i = 0; i < n; ++i) {
+      String ssidName = WiFi.SSID(i);
+      if (ssidName.length() == 0) continue;
 
-  for (int i = 0; i < n; ++i) {
-    String ssidName = WiFi.SSID(i);
-    if (ssidName.length() == 0) continue;
-
-    bool dup = false;
-    for (int j = 0; j < i; ++j) {
-      if (WiFi.SSID(j) == ssidName) {
-        dup = true;
-        break;
+      bool dup = false;
+      for (int j = 0; j < i; ++j) {
+        if (WiFi.SSID(j) == ssidName) {
+          dup = true;
+          break;
+        }
       }
-    }
-    if (dup) continue;
+      if (dup) continue;
 
-    int bestRssi = WiFi.RSSI(i);
-    for (int j = i + 1; j < n; ++j) {
-      if (WiFi.SSID(j) == ssidName && WiFi.RSSI(j) > bestRssi) {
-        bestRssi = WiFi.RSSI(j);
-      }
+      String esc = htmlEscape(ssidName);
+      String sel = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
+      wifiDropdownHtml += "<option value='" + esc + "'" + sel + ">" + esc + " (Ch " + String(WiFi.channel(i)) + ", " + String(WiFi.RSSI(i)) + " dBm)</option>";
     }
-
-    String escSsid = htmlEscapeAttr(ssidName);
-    String selected = (ssidName == String(config.wifi_ssid)) ? " selected" : "";
-    cachedWifiOptions += "<option value='" + escSsid + "'" + selected + ">" + escSsid + " (" + String(bestRssi) + " dBm)</option>";
   }
   WiFi.scanDelete();
 }
 
+void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
 void handleRoot() {
-  apStartTime = millis();
-  portalBusyUntil = millis() + 45000;
-  if (cachedWifiOptions.length() == 0 || server.hasArg("scan")) {
-    refreshWifiScanCache();
+  if (server.hasArg("scan")) {
+    scanNearbyWifi();
+    if (isApMode) {
+      WiFi.mode(WIFI_AP);
+      delay(80);
+    }
   }
 
-  String currentHost = htmlEscapeAttr(String(config.api_host));
-  String currentSsid = htmlEscapeAttr(String(config.wifi_ssid));
-  String ipStatus = isConfigMode ? "192.168.4.1 (Access Point)" : WiFi.localIP().toString() + " (Terhubung)";
+  String curSsid = htmlEscape(String(config.wifi_ssid));
+  String curHost = htmlEscape(String(config.api_host));
+  String passStatus = (strlen(config.wifi_pass) > 0) ? String(F("Tersimpan")) : String(F("Kosong (Open WiFi)"));
+  String ipText = isApMode ? String(F("192.168.4.1 (Mode AP)")) : (WiFi.localIP().toString() + F(" (Client)"));
+  String failHtml = "";
+  if (lastFailReason.length() > 0) {
+    failHtml += F("<div class=\"err\"><strong>Info Koneksi Terakhir:</strong> ");
+    failHtml += htmlEscape(lastFailReason);
+    failHtml += F("</div>");
+  }
 
   String html;
   html.reserve(2800);
-  html += FPSTR(PORTAL_HEAD_HTML);
-  html += ipStatus + F("</span></div><div class=\"info-box\"><strong>Alat:</strong> ") + String(DEVICE_CODE)
-       + F("<br><strong>IP Server Saat Ini:</strong> ") + currentHost
-       + F("</div><form action=\"/save\" method=\"POST\"><div class=\"form-group\">"
-           "<div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;\">"
-           "<label style=\"margin:0;\">Pilih WiFi Sekitar (2.4 GHz)</label>"
-           "<a href=\"/?scan=1\" style=\"font-size:11px;font-weight:700;color:#0f7a4a;text-decoration:none;\">Scan Ulang</a></div>"
-           "<select id=\"wifi_select\" onchange=\"if(this.value) document.getElementById('ssid').value=this.value;\">"
-           "<option value=\"\">-- Pilih Jaringan WiFi --</option>")
-       + cachedWifiOptions
-       + F("</select></div><div class=\"form-group\"><label>Nama WiFi (SSID)</label>"
-           "<input type=\"text\" id=\"ssid\" name=\"ssid\" value=\"") + currentSsid
-       + F("\" placeholder=\"Ketik nama WiFi jika tersembunyi\" required></div>"
-           "<div class=\"form-group\"><label>Password WiFi</label>"
-           "<input type=\"password\" name=\"pass\" placeholder=\"Isi password WiFi baru (kosong = tanpa sandi)\">"
-           "<label style=\"display:flex;align-items:center;gap:6px;text-transform:none;font-weight:500;font-size:11px;margin-top:6px;color:#475569;letter-spacing:0;\">"
-           "<input type=\"checkbox\" name=\"open_wifi\" value=\"1\" style=\"width:auto;margin:0;\"> WiFi baru tanpa password (Open WiFi)</label>"
-           "<div class=\"hint\">Pastikan hotspot/router berada di frekuensi 2.4 GHz. Jika ganti SSID dan sandi dikosongkan, sandi lama otomatis dihapus.</div></div>"
-           "<div class=\"form-group\"><label>IP Server Laptop / Host</label>"
-           "<input type=\"text\" name=\"host\" value=\"") + currentHost
-       + F("\" placeholder=\"Contoh: https://www.absensmknu.web.id atau 192.168.1.50\" required>"
-           "<div class=\"hint\">Domain cloud memakai https://, LAN memakai http://</div></div>"
-           "<button type=\"submit\" class=\"btn\">Simpan & Restart Alat</button></form></div></body></html>");
+  html += F("<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"UTF-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Pengaturan Registrasi RFID</title><style>"
+            "*{box-sizing:border-box}body{font-family:sans-serif;background:#f1f5f9;color:#0f172a;margin:0;padding:18px}"
+            ".card{max-width:420px;margin:0 auto;background:#fff;border-radius:14px;padding:20px;box-shadow:0 8px 20px rgba(0,0,0,.07)}"
+            "h2{margin:0 0 4px;font-size:19px;color:#0f7a4a;text-align:center}"
+            ".sub{text-align:center;font-size:12px;color:#64748b;margin-bottom:14px}"
+            ".info{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;font-size:12px;margin-bottom:12px;line-height:1.5}"
+            ".err{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:8px;padding:10px;font-size:12px;margin-bottom:12px}"
+            "label{display:block;font-size:12px;font-weight:700;color:#475569;margin:10px 0 4px}"
+            "input,select{width:100%;padding:10px;border:1.5px solid #cbd5e1;border-radius:8px;font-size:14px}"
+            ".hint{font-size:11px;color:#64748b;margin-top:4px}"
+            ".btn{width:100%;padding:12px;background:#0f7a4a;color:#fff;font-size:14px;font-weight:700;border:none;border-radius:8px;cursor:pointer;margin-top:14px}"
+            ".btn2{width:100%;padding:10px;background:#e2e8f0;color:#1e293b;font-size:13px;font-weight:700;border:none;border-radius:8px;cursor:pointer;margin-top:8px}"
+            "</style></head><body><div class=\"card\">"
+            "<h2>PENGATURAN ALAT RFID</h2><div class=\"sub\">Mode Registrasi Kartu</div>"
+            "<div class=\"info\"><strong>Status:</strong> ");
+  html += ipText;
+  html += F("<br><strong>WiFi Tersimpan:</strong> ");
+  html += curSsid;
+  html += F(" (Sandi: ");
+  html += passStatus;
+  html += F(")<br><strong>Server:</strong> ");
+  html += curHost;
+  html += F("</div>");
+  html += failHtml;
+  html += F("<form action=\"/save\" method=\"POST\">"
+            "<div style=\"display:flex;justify-content:space-between;align-items:center\">"
+            "<label style=\"margin-bottom:0\">Pilih WiFi 2.4GHz Sekitar</label>"
+            "<a href=\"/?scan=1\" style=\"font-size:11px;font-weight:700;color:#0f7a4a;text-decoration:none\">Scan Ulang</a></div>"
+            "<select id=\"ws\" onchange=\"if(this.value)document.getElementById('ssid').value=this.value\">"
+            "<option value=\"\">-- Pilih Jaringan WiFi --</option>");
+  html += wifiDropdownHtml;
+  html += F("</select>"
+            "<label>Nama WiFi (SSID)</label>"
+            "<input type=\"text\" id=\"ssid\" name=\"ssid\" value=\"");
+  html += curSsid;
+  html += F("\" required>"
+            "<label>Password WiFi</label>"
+            "<input type=\"password\" name=\"pass\" placeholder=\"Isi sandi WiFi (kosong = tanpa sandi)\">"
+            "<label style=\"display:flex;align-items:center;gap:6px;font-weight:400;margin-top:6px\">"
+            "<input type=\"checkbox\" name=\"open_wifi\" value=\"1\" style=\"width:auto\"> Open WiFi (tanpa password)</label>"
+            "<div class=\"hint\">ESP8266 hanya bisa konek ke WiFi/Hotspot frekuensi 2.4 GHz.</div>"
+            "<label>Host Server</label>"
+            "<input type=\"text\" name=\"host\" value=\"");
+  html += curHost;
+  html += F("\" required>"
+            "<button type=\"submit\" class=\"btn\">Simpan &amp; Hubungkan</button></form>"
+            "<form action=\"/retry\" method=\"POST\">"
+            "<button type=\"submit\" class=\"btn2\">Coba Konek Ulang Tanpa Ubah</button></form>"
+            "</div></body></html>");
 
   server.send(200, "text/html", html);
 }
 
-void handleSave() {
-  if (server.hasArg("ssid") && server.hasArg("host")) {
-    String newSsid = server.arg("ssid");
-    String newPass = server.arg("pass");
-    String newHost = server.arg("host");
+void saveAndRestartConfig(const String& newSsid, const String& newPass, const String& newHost, bool clearPass) {
+  strncpy(config.magic, "ABS2", sizeof(config.magic));
+  config.magic[sizeof(config.magic) - 1] = '\0';
 
-    newSsid.trim();
-    newHost = sanitizeHost(newHost);
+  strncpy(config.wifi_ssid, newSsid.c_str(), sizeof(config.wifi_ssid));
+  config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
 
-    String prevSsid = String(config.wifi_ssid);
-    bool ssidChanged = !newSsid.equals(prevSsid);
-    bool openWifi = server.hasArg("open_wifi") && server.arg("open_wifi") == "1";
+  if (clearPass) {
+    config.wifi_pass[0] = '\0';
+  } else if (newPass.length() > 0) {
+    strncpy(config.wifi_pass, newPass.c_str(), sizeof(config.wifi_pass));
+    config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
+  }
 
-    strncpy(config.magic, "ABS2", sizeof(config.magic));
-    config.magic[sizeof(config.magic) - 1] = '\0';
-    strncpy(config.wifi_ssid, newSsid.c_str(), sizeof(config.wifi_ssid));
-    config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
-    if (openWifi) {
-      config.wifi_pass[0] = '\0';
-    } else if (newPass.length() > 0) {
-      strncpy(config.wifi_pass, newPass.c_str(), sizeof(config.wifi_pass));
-      config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
-    } else if (ssidChanged) {
-      config.wifi_pass[0] = '\0';
-    }
-    strncpy(config.api_host, newHost.c_str(), sizeof(config.api_host));
-    config.api_host[sizeof(config.api_host) - 1] = '\0';
-    
-    saveConfig();
+  strncpy(config.api_host, newHost.c_str(), sizeof(config.api_host));
+  config.api_host[sizeof(config.api_host) - 1] = '\0';
 
-    String successPage = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Berhasil Disimpan</title>
-<style>
-  body { font-family: sans-serif; background: #f8fafc; text-align: center; padding: 40px 20px; }
-  .box { max-width: 380px; margin: auto; background: #fff; padding: 30px; border-radius: 16px; box-shadow: 0 4px 10px rgba(0,0,0,0.05); }
-  h3 { color: #0f7a4a; margin-top: 0; }
-  p { font-size: 14px; color: #475569; }
-</style>
-</head>
-<body>
-<div class="box">
-  <h3>Konfigurasi Berhasil Disimpan!</h3>
-  <p>Alat sedang merestart untuk menghubungkan ke:<br>
-  WiFi: <b>)rawliteral" + newSsid + R"rawliteral(</b><br>
-  Server: <b>)rawliteral" + newHost + R"rawliteral(</b></p>
-  <p style="font-size:12px;color:#94a3b8;margin-top:20px;">Silakan lihat layar LCD pada alat Anda.</p>
-</div>
-</body>
-</html>
-)rawliteral";
+  saveConfig();
 
-    server.send(200, "text/html", successPage);
+  displayMessage("Simpan Berhasil!", "Menghubungkan...");
+  Serial.println("[CONFIG SAVED] SSID=" + newSsid + " | Host=" + newHost);
 
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Simpan Berhasil!");
-    lcd.setCursor(0, 1);
-    lcd.print("Ke Mode Client..");
-    Serial.println("\n[CONFIG SAVED] Berhasil disimpan! Menghentikan Mode AP dan beralih ke Mode Client...");
-    
-    // Matikan DNS & SoftAP seketika, beralih ke Mode Client tanpa menunggu 5 menit
+  delay(800);
+  if (isApMode) {
     dnsServer.stop();
     WiFi.softAPdisconnect(true);
-    clearSdkWifiFlash();
-    isConfigMode = false;
-    delay(800);
-    ESP.restart();
-  } else {
-    server.send(400, "text/plain", "Data formulir tidak lengkap.");
   }
+  clearSdkWifiFlash();
+  delay(200);
+  ESP.restart();
 }
 
-// ================= PING & NETWORK DIAGNOSTIC HANDLERS =================
-void handlePing() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+void handleSave() {
+  String newSsid = "";
+  String newPass = "";
+  String newHost = "";
 
+  String plainTrim = server.hasArg("plain") ? server.arg("plain") : "";
+  plainTrim.trim();
+  bool isJsonBody = plainTrim.startsWith("{");
+
+  if (isJsonBody) {
+    newSsid = extractJsonValue(plainTrim, "\"ssid\":\"");
+    if (newSsid.length() == 0) newSsid = extractJsonValue(plainTrim, "\"wifi_ssid\":\"");
+    newPass = extractJsonValue(plainTrim, "\"pass\":\"");
+    if (newPass.length() == 0) newPass = extractJsonValue(plainTrim, "\"wifi_pass\":\"");
+    newHost = extractJsonValue(plainTrim, "\"host\":\"");
+    if (newHost.length() == 0) newHost = extractJsonValue(plainTrim, "\"api_host\":\"");
+  }
+
+  if (server.hasArg("ssid")) newSsid = server.arg("ssid");
+  if (server.hasArg("pass")) newPass = server.arg("pass");
+  if (server.hasArg("host")) newHost = server.arg("host");
+
+  newSsid.trim();
+  newHost.trim();
+
+  String prevSsid = String(config.wifi_ssid);
+  if (newSsid.length() == 0) newSsid = prevSsid;
+  newHost = (newHost.length() == 0) ? String(config.api_host) : sanitizeHost(newHost);
+
+  if (newSsid.length() == 0) {
+    server.send(400, "text/plain", "Nama WiFi (SSID) tidak valid.");
+    return;
+  }
+
+  bool ssidChanged = !newSsid.equals(prevSsid);
+  bool openWifi = server.hasArg("open_wifi") && server.arg("open_wifi") == "1";
+  bool clearPass = openWifi || (ssidChanged && newPass.length() == 0);
+  bool wantJson = isJsonBody || (server.hasHeader("Accept") && server.header("Accept").indexOf("application/json") >= 0);
+
+  if (wantJson) {
+    server.send(200, "application/json", "{\"success\":true,\"message\":\"Config disimpan, restarting...\",\"ssid\":\"" + newSsid + "\"}");
+  } else {
+    String page;
+    page.reserve(600);
+    page += F("<!DOCTYPE html><html><head><meta charset=\"UTF-8\">"
+              "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+              "<title>Disimpan</title><style>body{font-family:sans-serif;background:#f1f5f9;text-align:center;padding:40px 20px}"
+              ".box{max-width:360px;margin:auto;background:#fff;padding:24px;border-radius:12px}</style></head><body><div class=\"box\">"
+              "<h3 style=\"color:#0f7a4a;margin-top:0\">Tersimpan!</h3><p>Alat sedang restart dan mencoba terhubung ke:<br><b>");
+    page += htmlEscape(newSsid);
+    page += F("</b></p><p style=\"font-size:12px;color:#64748b\">Lihat IP atau status koneksi pada layar LCD alat.</p></div></body></html>");
+    server.send(200, "text/html", page);
+  }
+
+  saveAndRestartConfig(newSsid, newPass, newHost, clearPass);
+}
+
+void handleRetry() {
+  server.send(200, "text/html", F("<!DOCTYPE html><html><body style=\"font-family:sans-serif;text-align:center;padding:40px\">"
+                                  "<h3>Menghubungkan Ulang...</h3><p>Cek layar LCD alat Anda.</p></body></html>"));
+  delay(600);
+  if (isApMode) {
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+  }
+  ESP.restart();
+}
+
+void handlePing() {
+  sendCorsHeaders();
   if (server.method() == HTTP_OPTIONS) {
     server.send(204);
     return;
   }
 
-  webPingConnected = true;
-
-  String currentIp = (isConfigMode && WiFi.status() != WL_CONNECTED) ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
-  String netModeStr = isConfigMode ? (WiFi.status() == WL_CONNECTED ? "ap_sta" : "ap") : "client";
+  String currentIp = isApMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   String json = "{";
   json += "\"status\":\"connected\",";
   json += "\"success\":true,";
-  json += "\"mode\":\"" + netModeStr + "\",";
+  json += "\"mode\":\"" + String(isApMode ? "ap" : "client") + "\",";
   json += "\"device_code\":\"" + String(DEVICE_CODE) + "\",";
   json += "\"ip\":\"" + currentIp + "\",";
   json += "\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\",";
@@ -460,237 +581,103 @@ void handlePing() {
   json += "\"uptime_sec\":" + String(millis() / 1000) + ",";
   json += "\"server_host\":\"" + String(config.api_host) + "\"";
   json += "}";
-
   server.send(200, "application/json", json);
 
-  if (!isConfigMode) {
-    Serial.println("\n[PING] Ping dari Web diterima! Mengupdate LCD...");
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Connected!");
-    lcd.setCursor(0, 1);
-    lcd.print("Web Terhubung");
-    delay(2000);
+  if (!isApMode) {
+    displayMessage("Connected!", "Web Terhubung");
+    delay(1500);
     showStandby();
   }
 }
 
 void handleSwitchMode() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
-
+  sendCorsHeaders();
   if (server.method() == HTTP_OPTIONS) {
     server.send(204);
     return;
   }
-
-  String targetMode = "client";
-  if (server.hasArg("mode")) {
-    targetMode = server.arg("mode");
-  }
-
-  if (targetMode == "ap") {
-    server.send(200, "application/json", "{\"success\":true,\"mode\":\"ap_sta\",\"message\":\"AP Mode aktif tanpa memutus WiFi\"}");
+  String target = server.hasArg("mode") ? server.arg("mode") : "client";
+  if (target == "ap") {
+    server.send(200, "application/json", "{\"success\":true,\"mode\":\"ap\",\"message\":\"Membuka Mode AP\"}");
     delay(200);
-    startConfigPortal(true);
+    startApPortal();
   } else {
-    server.send(200, "application/json", "{\"success\":true,\"mode\":\"client\",\"message\":\"Kembali ke Mode Client\"}");
+    server.send(200, "application/json", "{\"success\":true,\"mode\":\"client\",\"message\":\"Restarting ke Mode Client\"}");
     delay(200);
-    if (isConfigMode) {
-      stopConfigPortalKeepWifi();
-    }
+    ESP.restart();
   }
 }
 
-// ================= MODALITAS WEBSERVER (DUAL AP+STA) =================
-void startConfigPortal(bool keepWifi) {
-  isConfigMode = true;
-  apStartTime = millis(); // Mulai timer 5 menit
-  portalBusyUntil = 0;
-
-  bool staConnected = (keepWifi && WiFi.status() == WL_CONNECTED);
-  isApKeepWifi = staConnected;
-
-  if (!staConnected) {
-    WiFi.disconnect(false);
-    WiFi.mode(WIFI_STA);
-    delay(100);
-  }
-  refreshWifiScanCache();
-
-  if (staConnected) {
-    WiFi.mode(WIFI_AP_STA);
-    delay(100);
-  } else {
-    WiFi.mode(WIFI_AP);
-    delay(100);
-  }
-
-  IPAddress apIP(192, 168, 4, 1);
-  IPAddress netMsk(255, 255, 255, 0);
-  WiFi.softAPConfig(apIP, apIP, netMsk);
-  int apChannel = staConnected ? WiFi.channel() : 1;
-  WiFi.softAP(AP_SSID, AP_PASS, apChannel, 0, 4);
-
-  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
-
+void registerWebRoutes(bool captiveMode) {
   server.on("/", handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/retry", HTTP_POST, handleRetry);
   server.on("/ping", handlePing);
   server.on("/status", handlePing);
   server.on("/switch_mode", handleSwitchMode);
-  server.on("/save", HTTP_POST, handleSave);
-  server.onNotFound([]() {
-    if (server.hostHeader() != WiFi.localIP().toString()) {
-      server.sendHeader("Location", "http://192.168.4.1/", true);
-      server.send(302, "text/plain", "");
-    } else {
-      handleRoot();
-    }
-  });
+  server.on("/favicon.ico", []() { server.send(204); });
 
-  server.begin();
+  if (captiveMode) {
+    server.onNotFound([]() {
+      String hostHdr = server.hostHeader();
+      if (hostHdr == "192.168.4.1" || hostHdr == WiFi.softAPIP().toString()) {
+        handleRoot();
+      } else {
+        server.sendHeader("Location", "http://192.168.4.1/", true);
+        server.send(302, "text/plain", "");
+      }
+    });
+  }
 
-  // Tampilkan SSID dan Password di Layar LCD untuk dikoneksikan ke laptop
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("AP: ESP-ABSENSI");
-  lcd.setCursor(0, 1);
-  lcd.print("PW: 12345678");
-
-  Serial.println(staConnected
-    ? "\n[MODE AP+STA AKTIF] Hotspot terbuka TANPA memutus WiFi!"
-    : "\n[MODE ACCESS POINT (AP) AKTIF - AUTO SWITCH 5 MENIT]");
-  Serial.println("SSID: " + String(AP_SSID));
-  Serial.println("Password: " + String(AP_PASS));
-  Serial.print("IP Web Portal: ");
-  Serial.println(WiFi.softAPIP());
-}
-
-void stopConfigPortalKeepWifi() {
-  dnsServer.stop();
-  WiFi.softAPdisconnect(true);
-  isConfigMode = false;
-  isApKeepWifi = false;
-
-  if (WiFi.status() == WL_CONNECTED) {
-    WiFi.mode(WIFI_STA);
-    delay(100);
-    Serial.println("\n[HOTSPOT AP DITUTUP] Kembali ke Mode Client murni (WiFi tetap terhubung).");
-    showStandby();
-  } else {
-    connectWiFi();
+  if (!webServerStarted) {
+    server.begin();
+    webServerStarted = true;
   }
 }
 
 void startLocalWebServer() {
-  server.on("/", handleRoot);
-  server.on("/ping", handlePing);
-  server.on("/status", handlePing);
-  server.on("/switch_mode", handleSwitchMode);
-  server.on("/save", HTTP_POST, handleSave);
-  server.begin();
-  Serial.println("Web Config Server aktif di: http://" + WiFi.localIP().toString());
+  registerWebRoutes(false);
+  Serial.println("[WEB] Server lokal aktif di http://" + WiFi.localIP().toString());
 }
 
-// ================= FUNGSI INISIALISASI =================
-void initHardware() {
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN); // SDA=D2, SCL=D1
-  Wire.setClock(100000);
+void startApPortal() {
+  isApMode = true;
+
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false);
+  WiFi.mode(WIFI_STA);
   delay(100);
+  scanNearbyWifi();
 
-  byte detectedAddr = 0;
-  Wire.beginTransmission(0x27);
-  if (Wire.endTransmission() == 0) {
-    detectedAddr = 0x27;
-    activeLcd = &lcd27;
-  } else {
-    Wire.beginTransmission(0x3F);
-    if (Wire.endTransmission() == 0) {
-      detectedAddr = 0x3F;
-      activeLcd = &lcd3F;
-    }
-  }
-
-  if (detectedAddr != 0) {
-    Serial.printf("[LCD I2C] Layar terdeteksi di alamat 0x%02X\n", detectedAddr);
-  } else {
-    Serial.println("[LCD I2C] Tidak ada respon di 0x27 maupun 0x3F. Menggunakan fallback 0x27.");
-    activeLcd = &lcd27;
-  }
-
-  activeLcd->init();
-  activeLcd->backlight();
-  activeLcd->clear();
-  activeLcd->setCursor(0, 0);
-  activeLcd->print("Mode Registrasi");
-  activeLcd->setCursor(0, 1);
-  activeLcd->print("Memulai...");
-
-  SPI.begin();
-  mfrc522.PCD_Init();
-}
-
-// ================= UTILITAS KHUSUS DISPLAY LCD 16x2 =================
-String fitLcd16(String str) {
-  str.trim();
-  if (str.length() > 16) {
-    return str.substring(0, 16);
-  }
-  return str;
-}
-
-void displayError(String line1, String line2) {
-  lcd.clear();
-  line1 = fitLcd16(line1);
-  line2 = fitLcd16(line2);
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-}
-
-void displayMessage(String line1, String line2) {
-  lcd.clear();
-  line1 = fitLcd16(line1);
-  line2 = fitLcd16(line2);
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-}
-
-void showStandby() {
-  lcd.clear();
-  if (webPingConnected) {
-    lcd.setCursor(0, 0);
-    lcd.print("Mode Registrasi");
-    lcd.setCursor(0, 1);
-    lcd.print("Tempelkan Kartu");
-  } else {
-    String ipStr = WiFi.localIP().toString();
-    String line2 = (ipStr.length() <= 12) ? ("IP: " + ipStr) : (ipStr.length() <= 13 ? ("IP:" + ipStr) : ipStr);
-    line2 = fitLcd16(line2);
-    lcd.setCursor(0, 0);
-    lcd.print("IP ESP (Client):");
-    lcd.setCursor(0, 1);
-    lcd.print(line2);
-  }
-}
-
-// ================= FUNGSI JARINGAN =================
-void clearSdkWifiFlash() {
-  WiFi.persistent(true);
-  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
   delay(100);
-  WiFi.persistent(false);
+  IPAddress apIP(192, 168, 4, 1);
+  IPAddress netMsk(255, 255, 255, 0);
+  WiFi.softAPConfig(apIP, apIP, netMsk);
+  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+
+  dnsServer.start(53, "*", apIP);
+  registerWebRoutes(true);
+
+  displayMessage("AP: ESP-ABSENSI", "PW: 12345678");
+  Serial.println("\n[AP MODE AKTIF] SSID=" + String(AP_SSID) + " | PW=" + String(AP_PASS) + " | http://192.168.4.1");
 }
 
-void beginStaConnection() {
+// ================= KONEKSI WIFI (SIMPEL & ANTI PUTUS DHCP) =================
+bool connectWiFi(unsigned long timeoutMs) {
+  isApMode = false;
+  lastFailReason = "";
+
+  displayMessage("Koneksi WiFi..", String(config.wifi_ssid));
+  Serial.println("\n[WiFi] Menghubungkan ke SSID: " + String(config.wifi_ssid));
+
   WiFi.persistent(false);
   WiFi.setAutoConnect(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Nonaktifkan modem sleep
+  enableChannels1To13();
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+  WiFi.hostname("ESP-ABSENSI-RFID");
   WiFi.disconnect(false);
   delay(150);
 
@@ -700,302 +687,169 @@ void beginStaConnection() {
     WiFi.begin(config.wifi_ssid);
   }
   WiFi.setAutoReconnect(true);
-}
 
-void connectWiFi() {
-  displayMessage("Koneksi WiFi...", String(config.wifi_ssid).substring(0, 16));
-  beginStaConnection();
+  unsigned long startMs = millis();
+  unsigned long lastSecDisplayed = 999;
 
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 48) { // ~24 detik toleransi
-    delay(500);
-    attempts++;
-    Serial.print(".");
-    handleSerialCommands();
-    if (attempts == 24 && WiFi.status() != WL_CONNECTED) {
-      Serial.println("\n[WiFi] Mencoba ulang koneksi ke " + String(config.wifi_ssid) + "...");
-      beginStaConnection();
+  while (millis() - startMs < timeoutMs) {
+    if (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0) {
+      String ipStr = WiFi.localIP().toString();
+      Serial.println("\n[WiFi] TERHUBUNG! IP: " + ipStr);
+      displayMessage("WiFi Terhubung!", formatIpLine(ipStr));
+      delay(3000);
+      return true;
     }
+
+    unsigned long elapsedSec = (millis() - startMs) / 1000;
+    if (elapsedSec != lastSecDisplayed) {
+      lastSecDisplayed = elapsedSec;
+      Serial.print(".");
+      String prog = "Koneksi " + String(elapsedSec) + "s...";
+      while (prog.length() < 16) prog += ' ';
+      lcd.setCursor(0, 0);
+      lcd.print(prog.substring(0, 16));
+    }
+
+    wl_status_t st = WiFi.status();
+    if (elapsedSec >= 12 && (st == WL_NO_SSID_AVAIL || st == WL_CONNECT_FAILED)) {
+      break;
+    }
+
+    handleSerialCommands();
+    delay(250);
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    webPingConnected = false;
-    WiFi.setSleepMode(WIFI_NONE_SLEEP);
-    String ipStr = WiFi.localIP().toString();
-    String line2 = (ipStr.length() <= 12) ? ("IP: " + ipStr) : (ipStr.length() <= 13 ? ("IP:" + ipStr) : ipStr);
+  wl_status_t st = WiFi.status();
+  if (st == WL_NO_SSID_AVAIL) {
+    lastFailReason = "SSID '" + String(config.wifi_ssid) + "' tidak ditemukan (pastikan 2.4 GHz & aktif).";
+    displayError("WiFi Tdk Ada", "Buka 192.168.4.1");
+  } else if (st == WL_CONNECT_FAILED) {
+    lastFailReason = "Password WiFi '" + String(config.wifi_ssid) + "' salah atau ditolak router.";
+    displayError("Sandi WiFi Slh", "Buka 192.168.4.1");
+  } else {
+    lastFailReason = "Timeout DHCP / gagal mendapat IP dari '" + String(config.wifi_ssid) + "'.";
+    displayError("Gagal Dapat IP", "Buka 192.168.4.1");
+  }
 
-    Serial.println("\n[WiFi] Connected! IP: " + ipStr);
-    startLocalWebServer();
+  Serial.println("\n[WiFi GAGAL] " + lastFailReason);
+  delay(2000);
+  return false;
+}
 
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("WiFi Terhubung!");
-    lcd.setCursor(0, 1);
-    lcd.print(line2);
-    delay(2000);
+// ================= HEARTBEAT & REGISTRASI =================
+void sendHeartbeat() {
+  if (isApMode || WiFi.status() != WL_CONNECTED) return;
 
-    // Segera kirim heartbeat awal ke server web agar status & LCD langsung beralih ke mode siap
-    handleHeartbeat();
-    if (!isConfigMode) {
+  String endpoint = buildApiUrl("/api/iot/heartbeat");
+  String payload = "{\"device_code\":\"" + String(DEVICE_CODE)
+                 + "\",\"ip_address\":\"" + WiFi.localIP().toString()
+                 + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid)
+                 + "\",\"wifi_mode\":\"client\"}";
+  String resp = "";
+  int code = sendHttpPostJson(endpoint, payload, 10000, resp);
+  lastHeartbeatMs = millis();
+
+  if (code == 200) {
+    Serial.println("[HEARTBEAT OK] 200 -> " + WiFi.localIP().toString());
+
+    if (resp.indexOf("\"ping_ack\":true") > 0) {
+      displayMessage("Connected!", "Web Terhubung");
+      delay(1400);
       showStandby();
     }
-  } else {
-    wl_status_t st = WiFi.status();
-    Serial.printf("\n[WiFi GAGAL] Status=%d -> SSID: %s\n", (int)st, config.wifi_ssid);
-    if (st == WL_NO_SSID_AVAIL) {
-      displayError("WiFi Tdk Ada", "Mode AP (5 Menit)");
-    } else if (st == WL_CONNECT_FAILED) {
-      displayError("Sandi WiFi Slh", "Mode AP (5 Menit)");
-    } else {
-      displayError("Gagal WiFi", "Mode AP (5 Menit)");
-    }
-    delay(1500);
-    startConfigPortal(false);
-  }
-}
 
-void checkWiFiConnection() {
-  if (isConfigMode) return;
-  if (WiFi.status() != WL_CONNECTED) {
-    static unsigned long lastReconnectAttempt = 0;
-    unsigned long now = millis();
-    // Beri jeda 15 detik agar proses DHCP tidak terpotong di tengah jalan
-    if (now - lastReconnectAttempt >= 15000) {
-      lastReconnectAttempt = now;
-      Serial.println("[WiFi] Koneksi terputus. Menghubungkan kembali...");
-      beginStaConnection();
-    }
-  }
-}
-
-// ================= FUNGSI HEARTBEAT =================
-void handleHeartbeat() {
-  if (WiFi.status() == WL_CONNECTED) {
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastHeartbeat >= heartbeatInterval || lastHeartbeat == 0) {
-      String endpoint = getHeartbeatEndpoint();
-      String wifiModeStr = isConfigMode ? (WiFi.status() == WL_CONNECTED ? "ap_sta" : "ap") : "client";
-      String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"ip_address\":\"" + WiFi.localIP().toString() + "\",\"wifi_ssid\":\"" + String(config.wifi_ssid) + "\",\"wifi_mode\":\"" + wifiModeStr + "\"}";
-      String resp = "";
-
-      int httpResponseCode = sendHttpPostJson(endpoint, payload, 12000, resp);
-      lastHeartbeat = millis();
-
-      if (httpResponseCode == 200) {
-        Serial.println("Heartbeat terkirim (Status: 200) -> " + endpoint);
-        bool firstCloudConnect = !webPingConnected;
-        webPingConnected = true;
-
-        if (resp.indexOf("\"ping_ack\":true") > 0) {
-          Serial.println("\n[PING CLOUD ACK] Ping dari Dashboard Web diterima!");
-          if (!isConfigMode) {
-            lcd.clear();
-            lcd.setCursor(0, 0);
-            lcd.print("Connected!");
-            lcd.setCursor(0, 1);
-            lcd.print("Web Terhubung");
-            delay(1500);
-            showStandby();
-          }
-        } else if (firstCloudConnect && !isConfigMode) {
-          showStandby();
-        }
-
-        if (resp.indexOf("\"switch_net_mode\":\"ap\"") > 0) {
-          if (!isConfigMode) startConfigPortal(true);
-        } else if (resp.indexOf("\"switch_net_mode\":\"client\"") > 0) {
-          if (isConfigMode) stopConfigPortalKeepWifi();
-        }
-
-        // Cek jika server mengirim pembaruan konfigurasi jarak jauh (Remote OTA Config)
-        if (resp.indexOf("\"config_update\"") > 0) {
-          String newSsid = extractJsonValue(resp, "\"wifi_ssid\":\"");
-          String newPass = extractJsonValue(resp, "\"wifi_pass\":\"");
-          String newHost = extractJsonValue(resp, "\"api_host\":\"");
-
-          bool changed = false;
-          bool ssidChanged = false;
-          if (newSsid.length() > 0 && newSsid != String(config.wifi_ssid)) {
-            strncpy(config.wifi_ssid, newSsid.c_str(), sizeof(config.wifi_ssid));
-            config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
-            changed = true;
-            ssidChanged = true;
-          }
-          if (newPass.length() > 0) {
-            strncpy(config.wifi_pass, newPass.c_str(), sizeof(config.wifi_pass));
-            config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
-            changed = true;
-          } else if (ssidChanged) {
-            config.wifi_pass[0] = '\0';
-          }
-          if (newHost.length() > 0) {
-            newHost = sanitizeHost(newHost);
-            if (newHost != String(config.api_host)) {
-              strncpy(config.api_host, newHost.c_str(), sizeof(config.api_host));
-              config.api_host[sizeof(config.api_host) - 1] = '\0';
-              changed = true;
-            }
-          }
-
-          if (changed) {
-            saveConfig();
-            displayMessage("Config Baru!", "Restarting...");
-            Serial.println("\n[REMOTE OTA CONFIG] Menerima konfigurasi baru dari dashboard!");
-            Serial.println("SSID: " + String(config.wifi_ssid));
-            Serial.println("Host: " + String(config.api_host));
-            clearSdkWifiFlash();
-            delay(1200);
-            ESP.restart();
-          }
-        }
-      } else {
-        Serial.println("Heartbeat gagal: " + String(httpResponseCode) + " -> " + endpoint
-                       + (resp.length() > 0 ? (" | Resp: " + resp.substring(0, 120)) : ""));
-      }
-    }
-  }
-}
-
-String extractJsonValue(String json, String key) {
-  int startIndex = json.indexOf(key);
-  if (startIndex >= 0) {
-    int valueStart = startIndex + key.length();
-    int endQuote = json.indexOf("\"", valueStart);
-    if (endQuote > valueStart) {
-      String val = json.substring(valueStart, endQuote);
-      val.replace("\\/", "/");
-      return val;
-    }
-  }
-  return "";
-}
-
-void handleSerialCommands() {
-  if (Serial.available() > 0) {
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim();
-    if (cmd.length() == 0) return;
-
-    if (cmd == "PING") {
-      Serial.println("PONG:ESP_READY");
-      return;
-    }
-
-    if (cmd == "AP" || cmd == "MODE_AP") {
-      startConfigPortal(true);
-      return;
-    }
-
-    if (cmd == "CLIENT" || cmd == "MODE_CLIENT") {
-      if (isConfigMode) stopConfigPortalKeepWifi();
-      return;
-    }
-
-    if (cmd == "GET_INFO") {
-      Serial.println("INFO:{\"ssid\":\"" + String(config.wifi_ssid) + "\",\"host\":\"" + String(config.api_host) + "\"}");
-      return;
-    }
-
-    if (cmd.startsWith("CONFIG:") || cmd.startsWith("{")) {
-      String json = cmd.startsWith("CONFIG:") ? cmd.substring(7) : cmd;
-      String newSsid = extractJsonValue(json, "\"wifi_ssid\":\"");
-      if (newSsid.length() == 0) newSsid = extractJsonValue(json, "\"ssid\":\"");
-      String newPass = extractJsonValue(json, "\"wifi_pass\":\"");
-      if (newPass.length() == 0) newPass = extractJsonValue(json, "\"pass\":\"");
-      String newHost = extractJsonValue(json, "\"api_host\":\"");
-      if (newHost.length() == 0) newHost = extractJsonValue(json, "\"host\":\"");
-
+    if (resp.indexOf("\"config_update\"") > 0) {
+      String newSsid = extractJsonValue(resp, "\"wifi_ssid\":\"");
+      String newPass = extractJsonValue(resp, "\"wifi_pass\":\"");
+      String newHost = extractJsonValue(resp, "\"api_host\":\"");
       newSsid.trim();
       newHost.trim();
 
-      String prevSsid = String(config.wifi_ssid);
-      if (newSsid.length() == 0) newSsid = prevSsid;
-      if (newHost.length() == 0) newHost = String(config.api_host);
-      else newHost = sanitizeHost(newHost);
+      String targetSsid = (newSsid.length() > 0) ? newSsid : String(config.wifi_ssid);
+      String targetHost = (newHost.length() > 0) ? sanitizeHost(newHost) : String(config.api_host);
+      bool ssidChanged = !targetSsid.equals(String(config.wifi_ssid));
+      bool changed = ssidChanged || (newPass.length() > 0) || (targetHost != String(config.api_host));
 
-      if (newSsid.length() > 0) {
-        bool ssidChanged = !newSsid.equals(prevSsid);
-        strncpy(config.magic, "ABS2", sizeof(config.magic));
-        config.magic[sizeof(config.magic) - 1] = '\0';
-        strncpy(config.wifi_ssid, newSsid.c_str(), sizeof(config.wifi_ssid));
-        config.wifi_ssid[sizeof(config.wifi_ssid) - 1] = '\0';
-
-        if (newPass.length() > 0) {
-          strncpy(config.wifi_pass, newPass.c_str(), sizeof(config.wifi_pass));
-          config.wifi_pass[sizeof(config.wifi_pass) - 1] = '\0';
-        } else if (ssidChanged) {
-          config.wifi_pass[0] = '\0';
-        }
-
-        strncpy(config.api_host, newHost.c_str(), sizeof(config.api_host));
-        config.api_host[sizeof(config.api_host) - 1] = '\0';
-
-        saveConfig();
-
-        Serial.println("OK:CONFIG_APPLIED");
-        displayMessage("Config via USB!", "Restarting...");
-        clearSdkWifiFlash();
-        delay(1000);
-        ESP.restart();
-      } else {
-        Serial.println("ERR:INVALID_SSID");
+      if (changed) {
+        bool clearPass = ssidChanged && (newPass.length() == 0);
+        saveAndRestartConfig(targetSsid, newPass, targetHost, clearPass);
       }
+    } else if (resp.indexOf("\"switch_net_mode\":\"ap\"") > 0) {
+      startApPortal();
     }
+  } else {
+    Serial.println("[HEARTBEAT GAGAL] HTTP " + String(code));
   }
 }
 
-// ================= FUNGSI RFID =================
-String readCardUID() {
-  if (!mfrc522.PICC_IsNewCardPresent() || !mfrc522.PICC_ReadCardSerial()) {
-    return "";
-  }
-
-  displayMessage("Membaca UID...", "");
-  delay(300);
-
-  String uidString = "";
-  for (byte i = 0; i < mfrc522.uid.size; i++) {
-    uidString += String(mfrc522.uid.uidByte[i] < 0x10 ? "0" : "");
-    uidString += String(mfrc522.uid.uidByte[i], HEX);
-  }
-  uidString.toUpperCase();
-
-  Serial.println("UID Terbaca: " + uidString);
-
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-
-  return uidString;
-}
-
-// ================= FUNGSI REGISTRASI =================
 void registerCard(String uidString) {
   displayMessage("Mengirim Data...", uidString);
-
   if (WiFi.status() != WL_CONNECTED) {
     displayError("Gagal Hubung", "WiFi Terputus");
+    delay(1500);
     return;
   }
 
   String payload = "{\"device_code\":\"" + String(DEVICE_CODE) + "\",\"rfid_uid\":\"" + uidString + "\"}";
-  String response = "";
-  int httpResponseCode = sendHttpPostJson(getApiEndpoint(), payload, 8000, response);
+  String resp = "";
+  int code = sendHttpPostJson(buildApiUrl("/api/iot/check"), payload, 8000, resp);
 
-  if (httpResponseCode > 0) {
-    Serial.println("HTTP Response code: " + String(httpResponseCode));
-    Serial.println(response);
-
-    if (httpResponseCode == 200 || httpResponseCode == 404) {
+  if (code > 0) {
+    Serial.println("[REGIS] HTTP " + String(code) + " -> " + resp);
+    if (code == 200 || code == 404) {
       displayMessage("Terkirim!", "Cek Dashboard");
     } else {
-      displayError("Server Error", "Code: " + String(httpResponseCode));
+      displayError("Server Error", "Code: " + String(code));
     }
   } else {
-    Serial.println("Error code: " + String(httpResponseCode));
     displayError("Gagal Hubung", "Cek Jaringan/Host");
   }
+  delay(2000);
+}
 
-  delay(2500);
+// ================= SERIAL COMMANDS =================
+void handleSerialCommands() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  if (cmd == "PING") {
+    Serial.println("PONG:ESP_READY");
+  } else if (cmd == "GET_INFO") {
+    Serial.println("INFO:{\"ssid\":\"" + String(config.wifi_ssid)
+                 + "\",\"ip\":\"" + WiFi.localIP().toString()
+                 + "\",\"ap\":" + String(isApMode ? "true" : "false")
+                 + ",\"host\":\"" + String(config.api_host) + "\"}");
+  } else if (cmd == "SCAN") {
+    scanNearbyWifi();
+  } else if (cmd == "AP" || cmd == "MODE_AP") {
+    startApPortal();
+  } else if (cmd == "CLIENT" || cmd == "REBOOT") {
+    ESP.restart();
+  } else if (cmd.startsWith("CONFIG:") || cmd.startsWith("{")) {
+    String json = cmd.startsWith("CONFIG:") ? cmd.substring(7) : cmd;
+    String newSsid = extractJsonValue(json, "\"wifi_ssid\":\"");
+    if (newSsid.length() == 0) newSsid = extractJsonValue(json, "\"ssid\":\"");
+    String newPass = extractJsonValue(json, "\"wifi_pass\":\"");
+    if (newPass.length() == 0) newPass = extractJsonValue(json, "\"pass\":\"");
+    String newHost = extractJsonValue(json, "\"api_host\":\"");
+    if (newHost.length() == 0) newHost = extractJsonValue(json, "\"host\":\"");
+
+    newSsid.trim();
+    newHost.trim();
+    String prevSsid = String(config.wifi_ssid);
+    if (newSsid.length() == 0) newSsid = prevSsid;
+    newHost = (newHost.length() == 0) ? String(config.api_host) : sanitizeHost(newHost);
+
+    if (newSsid.length() > 0) {
+      bool clearPass = !newSsid.equals(prevSsid) && (newPass.length() == 0);
+      Serial.println("OK:CONFIG_APPLIED");
+      saveAndRestartConfig(newSsid, newPass, newHost, clearPass);
+    } else {
+      Serial.println("ERR:INVALID_SSID");
+    }
+  }
 }
 
 // ================= SETUP & LOOP =================
@@ -1003,46 +857,42 @@ void setup() {
   Serial.begin(115200);
   WiFi.persistent(false);
   WiFi.setAutoConnect(false);
-  initHardware();
 
+  initHardware();
   loadConfig();
 
-  // Tampilkan splash screen
-  displayMessage("Mode Registrasi", "Memulai...");
-  delay(1000);
-
-  connectWiFi();
+  if (connectWiFi(25000)) {
+    startLocalWebServer();
+    sendHeartbeat();
+    if (!isApMode) showStandby();
+  } else {
+    startApPortal();
+  }
 }
 
 void loop() {
   handleSerialCommands();
 
-  if (isConfigMode) {
+  if (isApMode) {
     dnsServer.processNextRequest();
     server.handleClient();
-
-    // Aturan Otomatis: Setelah 5 menit mode AP, matikan AP tanpa memutus WiFi jika AP+STA
-    if (millis() - apStartTime >= AP_TIMEOUT_MS) {
-      Serial.println("\n[AP TIMEOUT 5 MENIT] Menutup Hotspot AP...");
-      stopConfigPortalKeepWifi();
-    }
-
-    if (!(isApKeepWifi && WiFi.status() == WL_CONNECTED)) {
-      return;
-    }
-  } else {
-    // Melayani web config di background pada http://<IP_ESP>/
-    server.handleClient();
+    return;
   }
 
-  checkWiFiConnection();
-  if (!isConfigMode || (long)(millis() - portalBusyUntil) >= 0) {
-    handleHeartbeat();
+  server.handleClient();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastReconnectMs >= RECONNECT_INTERVAL_MS) {
+      lastReconnectMs = millis();
+      Serial.println("[WiFi] Terputus, mencoba hubungkan kembali ke " + String(config.wifi_ssid) + "...");
+      WiFi.reconnect();
+    }
+  } else if (millis() - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS || lastHeartbeatMs == 0) {
+    sendHeartbeat();
   }
 
   String uid = readCardUID();
-  if (uid != "") {
-    webPingConnected = true; // Langsung aktifkan mode registrasi siap saat kartu ditempel
+  if (uid.length() > 0) {
     registerCard(uid);
     showStandby();
   }

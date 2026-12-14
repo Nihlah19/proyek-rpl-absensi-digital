@@ -45,8 +45,12 @@ class RfidController extends Controller {
     public function get_device_mode() {
         AuthHelper::checkRole(['admin']);
         $iotModel = $this->model('IotDevice');
-        $devices = $iotModel->getAllDevices();
-        $device = !empty($devices) ? $devices[0] : null;
+        $deviceId = (int)($_GET['device_id'] ?? 0);
+        $device = $deviceId > 0 ? $iotModel->getDeviceById($deviceId) : $iotModel->getByDeviceCode('ESP32_RFID_001');
+        if (!$device) {
+            $devices = $iotModel->getAllDevices();
+            $device = !empty($devices) ? $devices[0] : null;
+        }
 
         $this->respond(true, 'Status mode perangkat', [
             'app_mode'         => $device->app_mode ?? 'absen',
@@ -76,8 +80,12 @@ class RfidController extends Controller {
         }
 
         $iotModel = $this->model('IotDevice');
-        $devices = $iotModel->getAllDevices();
-        $device = !empty($devices) ? $devices[0] : null;
+        $deviceId = (int)($payload['device_id'] ?? 0);
+        $device = $deviceId > 0 ? $iotModel->getDeviceById($deviceId) : $iotModel->getByDeviceCode('ESP32_RFID_001');
+        if (!$device) {
+            $devices = $iotModel->getAllDevices();
+            $device = !empty($devices) ? $devices[0] : null;
+        }
 
         if (!$device) {
             $this->respond(false, 'Perangkat IoT tidak ditemukan', [], 404);
